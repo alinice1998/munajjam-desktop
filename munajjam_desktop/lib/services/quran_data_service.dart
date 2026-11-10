@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'package:flutter/services.dart';
 import '../models/alignment_models.dart';
+import 'quran_metadata.dart';
 
 class QuranDataService {
   static final QuranDataService _instance = QuranDataService._internal();
@@ -31,8 +32,8 @@ class QuranDataService {
   Future<List<String>> getSurahAyahs(int surahId, {String riwaya = 'hafsh'}) async {
     await loadData();
     final key = surahId.toString();
-    if (riwaya == 'warsh' && _warshData.containsKey(key)) {
-      return _warshData[key]!;
+    if (QuranMetadata.legacyRiwaya(riwaya) == 'warsh') {
+      return _warshData[key] ?? [];
     }
     if (_hafshData.containsKey(key)) {
       return _hafshData[key]!;
@@ -58,6 +59,7 @@ class QuranDataService {
       final dynamic decoded = jsonDecode(jsonString);
       if (decoded is! Map<String, dynamic>) return null;
       final data = decoded;
+      final importedRiwaya = QuranMetadata.importedRiwaya(data);
 
       // 1. صيغة segments (مثل ملف tmpdve8r7_6.json أو ملفات Ground Truth)
       if (data.containsKey('segments') && data['segments'] is List) {
@@ -165,6 +167,7 @@ class QuranDataService {
 
         return {
           'surahId': detectedSurahId,
+          'riwaya': importedRiwaya,
           'ayahs': ayahs,
           'breathGroups': breaths,
         };
@@ -173,7 +176,9 @@ class QuranDataService {
       // 2. صيغة Munajjam الرسمية أو صيغة الخادم ('ayahs' أو 'data')
       final rawAyahs = (data['ayahs'] ?? data['data']) as List?;
       final rawBreaths = (data['breath_groups'] ?? data['breaths']) as List?;
-      final surahId = (data['surah_id'] as num?)?.toInt() ?? defaultSurahId;
+      final surahId =
+          ((data['surah_number'] ?? data['surah_id']) as num?)?.toInt() ??
+          defaultSurahId;
 
       if (rawAyahs != null) {
         final ayahs = rawAyahs.map((a) => AyahSegment.fromJson(Map<String, dynamic>.from(a as Map))).toList();
@@ -182,6 +187,7 @@ class QuranDataService {
             : <BreathGroup>[];
         return {
           'surahId': surahId,
+          'riwaya': importedRiwaya,
           'ayahs': ayahs,
           'breathGroups': breaths,
         };

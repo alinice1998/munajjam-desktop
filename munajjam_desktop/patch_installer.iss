@@ -64,7 +64,9 @@ english.WelcomeLabel2=This patch will update your existing Munajjam installation
 ; 1. ملفات واجهة البرنامج المحدثة (Flutter Release)
 Source: "build\windows\x64\runner\Release\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
-; 2. سكربتات محرك التزمين المحدثة (Hybrid Aligner)
+; 2. سكربتات الخادم ومحرك التزمين المحدثة (Backend & Hybrid Aligner)
+Source: "..\munajjam_server.py"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\quran_metadata.py"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\hybrid_aligner\*"; DestDir: "{app}\hybrid_aligner"; Excludes: "__pycache__, *.pyc"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Run]
