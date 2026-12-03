@@ -8,6 +8,7 @@ import '../../core/theme/app_theme.dart';
 import '../../models/alignment_models.dart';
 import '../../providers/alignment_provider.dart';
 import '../../services/audio_service.dart';
+import '../../services/qa_notes_service.dart';
 import 'package:audioplayers/audioplayers.dart';
 import 'waveform_painter.dart';
 import 'repetitions_modal.dart';
@@ -46,8 +47,12 @@ class _WaveformEditorState extends State<WaveformEditor> {
   int? _hoveredIndex;
   bool? _hoveredIsStart;
   MouseCursor _currentCursor = SystemMouseCursors.basic;
+  String? _hoverInfoText;
 
   bool _autoScrollEnabled = true;
+  bool _quickBoundaryPreviewAutoPlay = true;
+  int _lastSessionRevision = -1;
+  int? _lastSyncedAyahIdx;
 
   @override
   void initState() {
@@ -114,6 +119,103 @@ class _WaveformEditorState extends State<WaveformEditor> {
         _scrollController.jumpTo(0.0);
       }
     });
+  }
+
+  /// تكبير وتصغير مرتكز على مؤشر التشغيل (إن كان مرئياً) أو منتصف الشاشة لمنع قفز الموجة وضياع الآية
+  void _setZoomAnchored(double targetPps, {required double totalDuration, required double viewportWidth}) {
+    final minLimit = (totalDuration > 0 && viewportWidth > 0)
+        ? _getDynamicMinPps(totalDuration, viewportWidth)
+        : _minPps;
+    final oldPps = _pixelsPerSecond;
+    final newPps = targetPps.clamp(minLimit, _maxPps);
+    if ((newPps - oldPps).abs() < 0.01) return;
+
+    final currentScroll = _scrollController.hasClients ? _scrollController.offset : 0.0;
+    final effectiveViewW = (_scrollController.hasClients && _scrollController.position.hasViewportDimension)
+        ? _scrollController.position.viewportDimension
+        : (viewportWidth > 0 ? viewportWidth : 900.0);
+
+    // تحديد نقطة الارتكاز: مؤشر التشغيل إذا كان ظاهراً حالياً، وإلا منتصف العرض الحالي
+    final playheadSec = AudioService().currentSeconds;
+    final playheadX = playheadSec * oldPps;
+    final isPlayheadVisible = playheadX >= currentScroll && playheadX <= currentScroll + effectiveViewW;
+    final anchorViewportX = isPlayheadVisible ? (playheadX - currentScroll) : (effectiveViewW / 2);
+    final anchorTimeSec = (currentScroll + anchorViewportX) / oldPps;
+
+    setState(() {
+      _pixelsPerSecond = newPps;
+    });
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_scrollController.hasClients) {
+        final maxScroll = _scrollController.position.maxScrollExtent;
+        final newScroll = (anchorTimeSec * newPps - anchorViewportX).clamp(0.0, maxScroll);
+        _scrollController.jumpTo(newScroll);
+      }
+    });
+  }
+
+  void _setVisibleSpanSeconds(double spanSeconds, {required double totalDuration, required double viewportWidth}) {
+    final effectiveViewW = (_scrollController.hasClients && _scrollController.position.hasViewportDimension)
+        ? _scrollController.position.viewportDimension
+        : (viewportWidth > 0 ? viewportWidth : 900.0);
+    if (spanSeconds <= 0) return;
+    _setZoomAnchored(effectiveViewW / spanSeconds, totalDuration: totalDuration, viewportWidth: effectiveViewW);
+  }
+
+  void _applySmartInitialZoomForNewSession(AlignmentProvider alignProvider) {
+    double totalSec = AudioService().totalSeconds;
+    if (totalSec <= 0 && alignProvider.segments.isNotEmpty) {
+      totalSec = alignProvider.segments.last.end;
+    }
+    if (totalSec <= 0 && alignProvider.breathGroups.isNotEmpty) {
+      totalSec = alignProvider.breathGroups.last.endTime;
+    }
+    final viewWidth = (_scrollController.hasClients && _scrollController.position.hasViewportDimension)
+        ? _scrollController.position.viewportDimension
+        : 1000.0;
+
+    if (totalSec > 0) {
+      // السور القصيرة (<= 3 دقائق): ملاءمة كاملة تلقائياً؛ السور الطويلة: نافذة مريحة ~45 ثانية لمنع تكدس الشارات
+      final targetPps = totalSec <= 180.0
+          ? (viewWidth / totalSec).clamp(0.01, 120.0)
+          : (viewWidth / 45.0).clamp(18.0, 90.0);
+      setState(() {
+        _pixelsPerSecond = targetPps;
+      });
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_scrollController.hasClients) {
+        _scrollController.jumpTo(0.0);
+      }
+    });
+  }
+
+  void _nudgePlayhead(double deltaSeconds, AlignmentProvider alignProvider) {
+    final total = AudioService().totalSeconds > 0
+        ? AudioService().totalSeconds
+        : (alignProvider.segments.isNotEmpty ? alignProvider.segments.last.end : 0.0);
+    final next = (AudioService().currentSeconds + deltaSeconds).clamp(0.0, total > 0 ? total : double.infinity);
+    AudioService().seek(next);
+    alignProvider.updateCurrentTime(next);
+    _ensureTimeVisible(next);
+  }
+
+  void _quickReviewStep({required bool forward, required AlignmentProvider alignProvider}) {
+    if (forward) {
+      alignProvider.navigateNext();
+    } else {
+      alignProvider.navigatePrevious();
+    }
+    final idx = alignProvider.currentSegmentIndex;
+    if (idx != null && idx < alignProvider.segments.length) {
+      final seg = alignProvider.segments[idx];
+      _ensureTimeVisible(seg.start);
+      if (_quickBoundaryPreviewAutoPlay) {
+        final previewEnd = min(seg.end, seg.start + 2.5);
+        AudioService().playSnippet(seg.start, previewEnd);
+      }
+    }
   }
 
   void _handleWheelZoom(PointerScrollEvent event, double mouseViewportX, {double totalDuration = 0, double viewportWidth = 0}) {
@@ -186,11 +288,12 @@ class _WaveformEditorState extends State<WaveformEditor> {
     );
   }
 
-  void _openReviewModal(BuildContext context, AlignmentProvider alignProvider) {
+  void _openReviewModal(BuildContext context, AlignmentProvider alignProvider, {bool openBoundaryTab = false}) {
     showDialog(
       context: context,
       builder: (ctx) => ReviewModal(
         localeCode: widget.localeCode,
+        initialShowBoundaryTab: openBoundaryTab,
         onNavigate: (timestamp) {
           AudioService().seek(timestamp);
           _ensureTimeVisible(timestamp);
@@ -250,7 +353,8 @@ class _WaveformEditorState extends State<WaveformEditor> {
     AudioService().seek(targetSec);
 
     // Update active selection
-    if (alignProvider.activeGranularity == AlignmentGranularity.ayah) {
+    if (alignProvider.activeGranularity == AlignmentGranularity.ayah ||
+        alignProvider.activeGranularity == AlignmentGranularity.word) {
       for (int i = 0; i < alignProvider.segments.length; i++) {
         final seg = alignProvider.segments[i];
         if (targetSec >= seg.start && targetSec <= seg.end) {
@@ -361,6 +465,39 @@ class _WaveformEditorState extends State<WaveformEditor> {
             ),
         ],
         PopupMenuItem(
+          value: 'preview_boundary',
+          child: const Row(
+            children: [
+              Icon(Icons.hearing_rounded, color: AppColors.accentCyan, size: 18),
+              SizedBox(width: 8),
+              Text('معاينة الحد الصوتي (±1.5 ثانية)'),
+            ],
+          ),
+        ),
+        if ((foundBreath != null && foundBreath.isRepetition) ||
+            (foundAyah != null && foundAyah.words.any((w) => w.isRepetition && clickSec >= w.start - 0.05 && clickSec <= w.end + 0.05)))
+          const PopupMenuItem(
+            value: 'dismiss_repetition',
+            child: Row(
+              children: [
+                Icon(Icons.verified_rounded, color: AppColors.scoreHigh, size: 18),
+                SizedBox(width: 8),
+                Text('إلغاء وسم التكرار (تأكيد سليم)'),
+              ],
+            ),
+          ),
+        if (foundAyah != null)
+          const PopupMenuItem(
+            value: 'add_qa_note',
+            child: Row(
+              children: [
+                Icon(Icons.bookmark_add_rounded, color: AppColors.warningAmber, size: 18),
+                SizedBox(width: 8),
+                Text('إضافة ملاحظة مراجعة (Bookmark)'),
+              ],
+            ),
+          ),
+        PopupMenuItem(
           value: 'play_continuous',
           child: const Row(
             children: [
@@ -402,6 +539,20 @@ class _WaveformEditorState extends State<WaveformEditor> {
         alignProvider.splitBreath(foundBreathIdx, clickSec);
       } else if (value == 'merge_breath' && foundBreathIdx != null) {
         alignProvider.mergeBreathWithNext(foundBreathIdx);
+      } else if (value == 'preview_boundary') {
+        audioService.playBoundaryPreview(clickSec);
+      } else if (value == 'dismiss_repetition') {
+        final ok = alignProvider.dismissRepetitionAtTime(clickSec);
+        if (ok && mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('تم إلغاء وسم التكرار وتأكيد سلامة الموضع (اضغط Ctrl+S للحفظ)'),
+              backgroundColor: AppColors.primaryEmerald,
+            ),
+          );
+        }
+      } else if (value == 'add_qa_note' && foundAyah != null) {
+        _showAddQaNoteDialog(alignProvider.selectedSurahId, foundAyah.ayahNumber, clickSec);
       } else if (value == 'play_continuous') {
         audioService.seek(clickSec);
         audioService.play();
@@ -514,7 +665,84 @@ class _WaveformEditorState extends State<WaveformEditor> {
     );
   }
 
-  /// كشف حواف المقاطع وتغيير شكل مؤشر الفأرة إلى مؤشر السحب بسهولة
+  void _showAddQaNoteDialog(int surahId, int ayahNumber, double timestamp) {
+    final noteCtrl = TextEditingController();
+    String selectedTag = 'recurring';
+    showDialog(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => Directionality(
+          textDirection: TextDirection.rtl,
+          child: AlertDialog(
+            backgroundColor: AppColors.surfaceCard,
+            title: Text('إضافة ملاحظة مراجعة — آية $ayahNumber', style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
+            content: SizedBox(
+              width: 420,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      ChoiceChip(
+                        label: const Text('خطأ متكرر', style: TextStyle(fontSize: 11)),
+                        selected: selectedTag == 'recurring',
+                        selectedColor: AppColors.dangerRed.withValues(alpha: 0.3),
+                        onSelected: (_) => setDialogState(() => selectedTag = 'recurring'),
+                      ),
+                      const SizedBox(width: 8),
+                      ChoiceChip(
+                        label: const Text('حالة فردية', style: TextStyle(fontSize: 11)),
+                        selected: selectedTag == 'single',
+                        selectedColor: AppColors.warningAmber.withValues(alpha: 0.3),
+                        onSelected: (_) => setDialogState(() => selectedTag = 'single'),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: noteCtrl,
+                    maxLines: 3,
+                    decoration: const InputDecoration(
+                      hintText: 'اكتب ملاحظتك حول هذا الموضع (مثل: قص مبكر / تكرار كاذب)...',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
+              ElevatedButton(
+                onPressed: () async {
+                  await QaNotesService().addNote(
+                    surahId: surahId,
+                    ayahNumber: ayahNumber,
+                    timestamp: timestamp,
+                    tag: selectedTag,
+                    note: noteCtrl.text,
+                  );
+                  if (ctx.mounted) Navigator.pop(ctx);
+                  if (mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(
+                        content: Text('تم حفظ الملاحظة في لوحة ملاحظات الختمة'),
+                        backgroundColor: AppColors.primaryEmerald,
+                      ),
+                    );
+                  }
+                },
+                style: ElevatedButton.styleFrom(backgroundColor: AppColors.primaryEmerald),
+                child: const Text('حفظ الملاحظة', style: TextStyle(color: Colors.white)),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// كشف حواف المقاطع وتغيير شكل مؤشر الفأرة إلى مؤشر السحب بسهولة + عرض تلميحة تفصيلية للون والثقة
   void _handleHover(PointerHoverEvent event, AlignmentProvider alignProvider) {
     if (_draggingIndex != null || _draggingWordIndex != null) return;
     final x = event.localPosition.dx;
@@ -523,10 +751,18 @@ class _WaveformEditorState extends State<WaveformEditor> {
 
     int? hitIdx;
     bool? hitIsStart;
+    String? infoText;
 
     if (alignProvider.activeGranularity == AlignmentGranularity.ayah) {
       for (int i = 0; i < alignProvider.segments.length; i++) {
         final seg = alignProvider.segments[i];
+        if (hoverSec >= seg.start && hoverSec <= seg.end) {
+          final pct = (seg.similarity * 100).toStringAsFixed(0);
+          final reason = seg.similarity < 0.85
+              ? ' • 🔴 دقة منخفضة جداً'
+              : (seg.similarity < alignProvider.ayahReviewThreshold ? ' • 🟡 تحتاج مراجعة' : '');
+          infoText = 'آية ${seg.ayahNumber} (${_formatTime(seg.start)} - ${_formatTime(seg.end)}) • دقة $pct%$reason';
+        }
         if ((hoverSec - seg.start).abs() <= thresholdSec) {
           hitIdx = i;
           hitIsStart = true;
@@ -540,6 +776,13 @@ class _WaveformEditorState extends State<WaveformEditor> {
     } else if (alignProvider.activeGranularity == AlignmentGranularity.breath) {
       for (int i = 0; i < alignProvider.breathGroups.length; i++) {
         final bg = alignProvider.breathGroups[i];
+        if (hoverSec >= bg.startTime && hoverSec <= bg.endTime) {
+          final pct = (bg.similarity * 100).toStringAsFixed(0);
+          final reason = bg.isRepetition
+              ? ' • 🟣 تكرار وقف وابتداء'
+              : (bg.similarity < alignProvider.breathReviewThreshold ? ' • 🔴 دقة منخفضة' : '');
+          infoText = 'سكتة #${bg.groupIndex} (${_formatTime(bg.startTime)} - ${_formatTime(bg.endTime)}) • دقة $pct%$reason';
+        }
         if ((hoverSec - bg.startTime).abs() <= thresholdSec) {
           hitIdx = i;
           hitIsStart = true;
@@ -555,6 +798,13 @@ class _WaveformEditorState extends State<WaveformEditor> {
         final seg = alignProvider.segments[a];
         for (int w = 0; w < seg.words.length; w++) {
           final word = seg.words[w];
+          if (hoverSec >= word.start && hoverSec <= word.end) {
+            final pct = (word.confidence * 100).toStringAsFixed(0);
+            final reason = word.isRepetition
+                ? ' • 🟣 كلمة مكررة'
+                : (word.confidence < alignProvider.wordReviewThreshold ? ' • 🔴 ثقة منخفضة' : '');
+            infoText = 'كلمة «${word.word}» (آية ${seg.ayahNumber}) • دقة $pct%$reason';
+          }
           if ((hoverSec - word.start).abs() <= thresholdSec) {
             hitIdx = a * 1000 + w;
             hitIsStart = true;
@@ -570,11 +820,15 @@ class _WaveformEditorState extends State<WaveformEditor> {
     }
 
     final newCursor = hitIdx != null ? SystemMouseCursors.resizeLeftRight : SystemMouseCursors.basic;
-    if (_hoveredIndex != hitIdx || _hoveredIsStart != hitIsStart || _currentCursor != newCursor) {
+    if (_hoveredIndex != hitIdx ||
+        _hoveredIsStart != hitIsStart ||
+        _currentCursor != newCursor ||
+        _hoverInfoText != infoText) {
       setState(() {
         _hoveredIndex = hitIdx;
         _hoveredIsStart = hitIsStart;
         _currentCursor = newCursor;
+        _hoverInfoText = infoText;
       });
     }
   }
@@ -753,6 +1007,27 @@ class _WaveformEditorState extends State<WaveformEditor> {
     final alignProvider = context.watch<AlignmentProvider>();
     final audioService = AudioService();
     final isRTL = widget.localeCode == 'ar';
+
+    // 1. إعادة ضبط التكبير وموضع التمرير تلقائياً عند تحميل سورة جديدة (حل تسرّب الموضع والزوم)
+    if (_lastSessionRevision != alignProvider.sessionRevision) {
+      _lastSessionRevision = alignProvider.sessionRevision;
+      _lastSyncedAyahIdx = alignProvider.currentSegmentIndex;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          _applySmartInitialZoomForNewSession(alignProvider);
+        }
+      });
+    } else if (alignProvider.currentSegmentIndex != _lastSyncedAyahIdx) {
+      // 2. توسيط الموجة تلقائياً عند تغيير الآية من القائمة أو عبر «اذهب لآية #»
+      _lastSyncedAyahIdx = alignProvider.currentSegmentIndex;
+      final idx = alignProvider.currentSegmentIndex;
+      if (idx != null && idx >= 0 && idx < alignProvider.segments.length && !audioService.isPlaying) {
+        final targetSec = alignProvider.segments[idx].start;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _ensureTimeVisible(targetSec);
+        });
+      }
+    }
 
     return Focus(
       autofocus: false,
@@ -1130,18 +1405,91 @@ class _WaveformEditorState extends State<WaveformEditor> {
                   ),
                 ],
 
+                // Boundary QA Issues Pill (فاحص سلامة الحدود التلقائي)
+                if (alignProvider.boundaryIssues.isNotEmpty) ...[
+                  const SizedBox(width: 6),
+                  Builder(
+                    builder: (context) {
+                      final issues = alignProvider.boundaryIssues;
+                      final hasErr = issues.any((e) => e.isError);
+                      final color = hasErr ? AppColors.dangerRed : AppColors.warningAmber;
+                      return Tooltip(
+                        message: 'فاحص سلامة الحدود التلقائي: تم رصد ${issues.length} ملاحظة في حدود الآيات (انقر للمراجعة أو الإصلاح)',
+                        child: InkWell(
+                          onTap: () => _openReviewModal(context, alignProvider, openBoundaryTab: true),
+                          borderRadius: BorderRadius.circular(8),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
+                            decoration: BoxDecoration(
+                              color: color.withValues(alpha: 0.14),
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(color: color.withValues(alpha: 0.45)),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(Icons.warning_amber_rounded, size: 13, color: color),
+                                const SizedBox(width: 4),
+                                Text(
+                                  'حدود (${issues.length})',
+                                  style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.bold, color: color),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ],
+
                 const Spacer(),
 
-                // Save Status Indicator
-                if (alignProvider.saveStatus == 'saved') ...[
+                // Save / Unsaved Status Indicator
+                if (alignProvider.hasUnsavedChanges) ...[
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: AppColors.warningAmber.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(6),
+                      border: Border.all(color: AppColors.warningAmber.withValues(alpha: 0.4)),
+                    ),
+                    child: const Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(Icons.edit_notifications_rounded, color: AppColors.warningAmber, size: 13),
+                        SizedBox(width: 4),
+                        Text(
+                          'تعديلات غير محفوظة *',
+                          style: TextStyle(color: AppColors.warningAmber, fontSize: 10.5, fontWeight: FontWeight.bold),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                ] else if (alignProvider.saveStatus == 'saved') ...[
                   const Icon(Icons.check_circle_rounded, color: AppColors.scoreHigh, size: 14),
                   const SizedBox(width: 4),
                   Text(
                     AppLocale.get(context, 'saved', localeCode: widget.localeCode),
                     style: const TextStyle(color: AppColors.scoreHigh, fontSize: 11, fontWeight: FontWeight.w600),
                   ),
-                  const SizedBox(width: 12),
+                  const SizedBox(width: 8),
                 ],
+
+                // Color Legend Tooltip Icon
+                Tooltip(
+                  message: 'دليل ألوان الموجة:\n• أخضر: دقة عالية ومطابقة سليمة\n• أصفر / أحمر: دقة منخفضة تحتاج مراجعة\n• بنفسجي: تكرار وقف وابتداء\n• السحب العادي: يعدّل الآيتين المتجاورتين معاً | Shift+سحب: تعديل منفرد',
+                  child: Container(
+                    padding: const EdgeInsets.all(5),
+                    decoration: BoxDecoration(
+                      color: Colors.white.withValues(alpha: 0.04),
+                      borderRadius: BorderRadius.circular(6),
+                      border: Border.all(color: AppColors.glassBorder),
+                    ),
+                    child: const Icon(Icons.palette_outlined, size: 14, color: AppColors.textSecondary),
+                  ),
+                ),
 
                 // Auto Scroll Follow Playhead Toggle
                 IconButton(
@@ -1165,7 +1513,7 @@ class _WaveformEditorState extends State<WaveformEditor> {
                   tooltip: 'الانتقال بموجات الصوت إلى موضع القراءة الحالي',
                 ),
 
-                const SizedBox(width: 4),
+                const SizedBox(width: 2),
 
                 // Fit entire Surah button
                 IconButton(
@@ -1183,7 +1531,7 @@ class _WaveformEditorState extends State<WaveformEditor> {
                   tooltip: 'ملاءمة كامل السورة للشاشة عند أقصى حد',
                 ),
 
-                // Zoom Controls & Wheel hint
+                // Anchored Zoom Controls (No Focus Jump!)
                 IconButton(
                   onPressed: () {
                     double totalSec = audioService.totalSeconds;
@@ -1193,16 +1541,13 @@ class _WaveformEditorState extends State<WaveformEditor> {
                     final viewWidth = _scrollController.hasClients && _scrollController.position.hasViewportDimension
                         ? _scrollController.position.viewportDimension
                         : 900.0;
-                    final dynamicMin = _getDynamicMinPps(totalSec, viewWidth);
-                    setState(() {
-                      _pixelsPerSecond = (_pixelsPerSecond - 15).clamp(dynamicMin, _maxPps);
-                    });
+                    _setZoomAnchored(_pixelsPerSecond * 0.78, totalDuration: totalSec, viewportWidth: viewWidth);
                   },
                   icon: const Icon(Icons.zoom_out, size: 18),
                   tooltip: AppLocale.get(context, 'zoomOut', localeCode: widget.localeCode),
                 ),
                 SizedBox(
-                  width: 90,
+                  width: 82,
                   child: SliderTheme(
                     data: SliderTheme.of(context).copyWith(
                       thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
@@ -1224,9 +1569,7 @@ class _WaveformEditorState extends State<WaveformEditor> {
                         min: dynamicMin,
                         max: _maxPps,
                         onChanged: (val) {
-                          setState(() {
-                            _pixelsPerSecond = val;
-                          });
+                          _setZoomAnchored(val, totalDuration: totalSec, viewportWidth: viewWidth);
                         },
                       );
                     }),
@@ -1241,10 +1584,7 @@ class _WaveformEditorState extends State<WaveformEditor> {
                     final viewWidth = _scrollController.hasClients && _scrollController.position.hasViewportDimension
                         ? _scrollController.position.viewportDimension
                         : 900.0;
-                    final dynamicMin = _getDynamicMinPps(totalSec, viewWidth);
-                    setState(() {
-                      _pixelsPerSecond = (_pixelsPerSecond + 15).clamp(dynamicMin, _maxPps);
-                    });
+                    _setZoomAnchored(_pixelsPerSecond * 1.28, totalDuration: totalSec, viewportWidth: viewWidth);
                   },
                   icon: const Icon(Icons.zoom_in, size: 18),
                   tooltip: AppLocale.get(context, 'zoomIn', localeCode: widget.localeCode),
@@ -1319,6 +1659,7 @@ class _WaveformEditorState extends State<WaveformEditor> {
                                           setState(() {
                                             _hoveredIndex = null;
                                             _hoveredIsStart = null;
+                                            _hoverInfoText = null;
                                             _currentCursor = SystemMouseCursors.basic;
                                           });
                                         }
@@ -1429,149 +1770,332 @@ class _WaveformEditorState extends State<WaveformEditor> {
           // Divider
           const Divider(height: 1, color: AppColors.glassBorder),
 
-          // 3. Bottom Status Bar: Scroll Buttons, Time, Info, Speed & Height Presets
+          // 3. Bottom Status Bar: Fine Nudge, Quick Boundary Review, Zoom Spans, Hover Info, Speed & Height Presets
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-            child: Row(
-              textDirection: isRTL ? TextDirection.rtl : TextDirection.ltr,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                // Waveform Channel Horizontal Scroll Buttons
-                Container(
-                  decoration: BoxDecoration(
-                    color: Colors.white.withOpacity(0.04),
-                    borderRadius: BorderRadius.circular(6),
-                    border: Border.all(color: AppColors.glassBorder),
-                  ),
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
                   child: Row(
-                    mainAxisSize: MainAxisSize.min,
+                    textDirection: isRTL ? TextDirection.rtl : TextDirection.ltr,
                     children: [
-                      IconButton(
-                        icon: const Icon(Icons.arrow_left_rounded, size: 20, color: Colors.white),
-                        padding: EdgeInsets.zero,
-                        constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
-                        tooltip: 'تمرير قناة الموجات لليسار',
-                        onPressed: () => _scrollBy(-120),
-                      ),
-                      Container(width: 1, height: 14, color: AppColors.glassBorder),
-                      IconButton(
-                        icon: const Icon(Icons.arrow_right_rounded, size: 20, color: Colors.white),
-                        padding: EdgeInsets.zero,
-                        constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
-                        tooltip: 'تمرير قناة الموجات لليمين',
-                        onPressed: () => _scrollBy(120),
-                      ),
-                    ],
-                  ),
-                ),
-
-                const SizedBox(width: 10),
-
-                // Current Time & Duration Badge
-                ValueListenableBuilder<Duration>(
-                  valueListenable: audioService.positionNotifier,
-                  builder: (context, pos, _) {
-                    final current = pos.inMilliseconds / 1000.0;
-                    final total = audioService.totalSeconds;
-                    return Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                      decoration: BoxDecoration(
-                        color: Colors.black.withOpacity(0.3),
-                        borderRadius: BorderRadius.circular(6),
-                        border: Border.all(color: AppColors.glassBorder),
-                      ),
-                      child: Text(
-                        '${_formatTime(current)} / ${_formatTime(total)}',
-                        style: const TextStyle(
-                          fontFamily: 'monospace',
-                          fontSize: 11,
-                          fontWeight: FontWeight.bold,
-                          color: AppColors.primaryEmerald,
+                      // Waveform Channel Horizontal Scroll Buttons
+                      Container(
+                        decoration: BoxDecoration(
+                          color: Colors.white.withValues(alpha: 0.04),
+                          borderRadius: BorderRadius.circular(6),
+                          border: Border.all(color: AppColors.glassBorder),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            IconButton(
+                              icon: const Icon(Icons.arrow_left_rounded, size: 18, color: Colors.white),
+                              padding: EdgeInsets.zero,
+                              constraints: const BoxConstraints(minWidth: 24, minHeight: 24),
+                              tooltip: 'تمرير قناة الموجات لليسار',
+                              onPressed: () => _scrollBy(-120),
+                            ),
+                            Container(width: 1, height: 14, color: AppColors.glassBorder),
+                            IconButton(
+                              icon: const Icon(Icons.arrow_right_rounded, size: 18, color: Colors.white),
+                              padding: EdgeInsets.zero,
+                              constraints: const BoxConstraints(minWidth: 24, minHeight: 24),
+                              tooltip: 'تمرير قناة الموجات لليمين',
+                              onPressed: () => _scrollBy(120),
+                            ),
+                          ],
                         ),
                       ),
-                    );
-                  },
-                ),
 
-                const SizedBox(width: 10),
+                      const SizedBox(width: 8),
 
-                // Selected Granularity Item Quick Info
-                if (alignProvider.activeGranularity == AlignmentGranularity.ayah &&
-                    alignProvider.currentSegmentIndex != null &&
-                    alignProvider.currentSegmentIndex! < alignProvider.segments.length) ...[
-                  Builder(builder: (context) {
-                    final ayah = alignProvider.segments[alignProvider.currentSegmentIndex!];
-                    return Text(
-                      'الآية الحالية: ${ayah.ayahNumber} (${ayah.start.toStringAsFixed(2)}s - ${ayah.end.toStringAsFixed(2)}s)',
-                      style: const TextStyle(fontSize: 11, color: AppColors.textSecondary),
-                    );
-                  }),
-                ] else if (alignProvider.activeGranularity == AlignmentGranularity.breath &&
-                    alignProvider.currentBreathIndex != null &&
-                    alignProvider.currentBreathIndex! < alignProvider.breathGroups.length) ...[
-                  Builder(builder: (context) {
-                    final breath = alignProvider.breathGroups[alignProvider.currentBreathIndex!];
-                    return Text(
-                      'النَّفَس الحالي: ${breath.groupIndex} (${breath.startTime.toStringAsFixed(2)}s - ${breath.endTime.toStringAsFixed(2)}s)',
-                      style: const TextStyle(fontSize: 11, color: AppColors.primaryTeal),
-                    );
-                  }),
-                ],
-
-                const Spacer(),
-
-                // Playback Speed Selector
-                ValueListenableBuilder<double>(
-                  valueListenable: audioService.playbackRateNotifier,
-                  builder: (context, rate, _) {
-                    return Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [0.75, 1.0, 1.25, 1.5].map((r) {
-                        final isSel = (rate - r).abs() < 0.05;
-                        return GestureDetector(
-                          onTap: () => audioService.setPlaybackRate(r),
-                          child: Container(
-                            margin: const EdgeInsets.only(left: 4),
-                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                      // Current Time & Duration Badge
+                      ValueListenableBuilder<Duration>(
+                        valueListenable: audioService.positionNotifier,
+                        builder: (context, pos, _) {
+                          final current = pos.inMilliseconds / 1000.0;
+                          final total = audioService.totalSeconds;
+                          return Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                             decoration: BoxDecoration(
-                              color: isSel ? AppColors.primaryEmerald.withOpacity(0.2) : Colors.transparent,
-                              borderRadius: BorderRadius.circular(4),
-                              border: Border.all(
-                                color: isSel ? AppColors.primaryEmerald : Colors.transparent,
-                              ),
+                              color: Colors.black.withValues(alpha: 0.3),
+                              borderRadius: BorderRadius.circular(6),
+                              border: Border.all(color: AppColors.glassBorder),
                             ),
                             child: Text(
-                              '${r}x',
-                              style: TextStyle(
-                                fontSize: 10,
-                                fontWeight: isSel ? FontWeight.bold : FontWeight.normal,
-                                color: isSel ? AppColors.primaryEmerald : AppColors.textMuted,
+                              '${_formatTime(current)} / ${_formatTime(total)}',
+                              style: const TextStyle(
+                                fontFamily: 'monospace',
+                                fontSize: 11,
+                                fontWeight: FontWeight.bold,
+                                color: AppColors.primaryEmerald,
                               ),
                             ),
+                          );
+                        },
+                      ),
+
+                      const SizedBox(width: 8),
+
+                      // Fine Nudge Controls (-10s -1s -100ms | +100ms +1s +10s) — LTR to match waveform timeline
+                      Directionality(
+                        textDirection: TextDirection.ltr,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 2),
+                          decoration: BoxDecoration(
+                            color: Colors.white.withValues(alpha: 0.03),
+                            borderRadius: BorderRadius.circular(6),
+                            border: Border.all(color: AppColors.glassBorder),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              _buildNudgeBtn('-10s', -10.0, alignProvider),
+                              _buildNudgeBtn('-1s', -1.0, alignProvider),
+                              _buildNudgeBtn('-100ms', -0.1, alignProvider),
+                              Container(width: 1, height: 12, color: AppColors.glassBorder, margin: const EdgeInsets.symmetric(horizontal: 2)),
+                              _buildNudgeBtn('+100ms', 0.1, alignProvider),
+                              _buildNudgeBtn('+1s', 1.0, alignProvider),
+                              _buildNudgeBtn('+10s', 10.0, alignProvider),
+                            ],
+                          ),
+                        ),
+                      ),
+
+                      const SizedBox(width: 8),
+
+                      // Quick Boundary Review Controls (السابقة / معاينة الحد / التالية)
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: AppColors.primaryTeal.withValues(alpha: 0.08),
+                          borderRadius: BorderRadius.circular(6),
+                          border: Border.all(color: AppColors.primaryTeal.withValues(alpha: 0.3)),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Tooltip(
+                              message: 'الآية التالية مع معاينة المطلع',
+                              child: InkWell(
+                                onTap: () => _quickReviewStep(forward: true, alignProvider: alignProvider),
+                                borderRadius: BorderRadius.circular(4),
+                                child: const Padding(
+                                  padding: EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(
+                                        Icons.chevron_right_rounded,
+                                        size: 14,
+                                        color: AppColors.primaryTeal,
+                                        textDirection: TextDirection.ltr,
+                                      ),
+                                      Text('التالية', style: TextStyle(fontSize: 10, color: AppColors.primaryTeal, fontWeight: FontWeight.bold)),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                            Container(width: 1, height: 12, color: AppColors.glassBorder, margin: const EdgeInsets.symmetric(horizontal: 2)),
+                            Tooltip(
+                              message: 'معاينة الحد الحالي (±1.5 ثانية حول مؤشر التشغيل)',
+                              child: InkWell(
+                                onTap: () => audioService.playBoundaryPreview(audioService.currentSeconds),
+                                borderRadius: BorderRadius.circular(4),
+                                child: const Padding(
+                                  padding: EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(Icons.hearing_rounded, size: 12, color: AppColors.accentCyan),
+                                      SizedBox(width: 3),
+                                      Text('معاينة الحد', style: TextStyle(fontSize: 10, color: AppColors.accentCyan, fontWeight: FontWeight.bold)),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                            Container(width: 1, height: 12, color: AppColors.glassBorder, margin: const EdgeInsets.symmetric(horizontal: 2)),
+                            Tooltip(
+                              message: 'الآية السابقة مع معاينة المطلع',
+                              child: InkWell(
+                                onTap: () => _quickReviewStep(forward: false, alignProvider: alignProvider),
+                                borderRadius: BorderRadius.circular(4),
+                                child: const Padding(
+                                  padding: EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Text('السابقة', style: TextStyle(fontSize: 10, color: AppColors.primaryTeal, fontWeight: FontWeight.bold)),
+                                      Icon(
+                                        Icons.chevron_left_rounded,
+                                        size: 14,
+                                        color: AppColors.primaryTeal,
+                                        textDirection: TextDirection.ltr,
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 3),
+                            Tooltip(
+                              message: _quickBoundaryPreviewAutoPlay
+                                  ? 'تشغيل المطلع تلقائياً عند الانتقال (مفعّل)'
+                                  : 'تشغيل المطلع تلقائياً عند الانتقال (معطّل)',
+                              child: InkWell(
+                                onTap: () => setState(() => _quickBoundaryPreviewAutoPlay = !_quickBoundaryPreviewAutoPlay),
+                                child: Icon(
+                                  _quickBoundaryPreviewAutoPlay ? Icons.volume_up_rounded : Icons.volume_off_rounded,
+                                  size: 13,
+                                  color: _quickBoundaryPreviewAutoPlay ? AppColors.primaryEmerald : AppColors.textMuted,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+
+                      const SizedBox(width: 8),
+
+                      // Quick Time-Span Zoom Buttons (10s / 30s / 60s / 120s / الكل)
+                      Builder(builder: (context) {
+                        double totalSec = audioService.totalSeconds;
+                        if (totalSec <= 0 && alignProvider.segments.isNotEmpty) {
+                          totalSec = alignProvider.segments.last.end;
+                        }
+                        final viewWidth = _scrollController.hasClients && _scrollController.position.hasViewportDimension
+                            ? _scrollController.position.viewportDimension
+                            : 900.0;
+                        return Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 2),
+                          decoration: BoxDecoration(
+                            color: Colors.white.withValues(alpha: 0.03),
+                            borderRadius: BorderRadius.circular(6),
+                            border: Border.all(color: AppColors.glassBorder),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              for (final sec in [10.0, 30.0, 60.0, 120.0])
+                                InkWell(
+                                  onTap: () => _setVisibleSpanSeconds(sec, totalDuration: totalSec, viewportWidth: viewWidth),
+                                  borderRadius: BorderRadius.circular(4),
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+                                    child: Text(
+                                      '${sec.toInt()}s',
+                                      style: const TextStyle(fontSize: 9.5, color: AppColors.textSecondary),
+                                    ),
+                                  ),
+                                ),
+                              InkWell(
+                                onTap: () => _fitEntireSurah(totalSec, viewWidth),
+                                borderRadius: BorderRadius.circular(4),
+                                child: const Padding(
+                                  padding: EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+                                  child: Text('الكل', style: TextStyle(fontSize: 9.5, color: AppColors.primaryTeal, fontWeight: FontWeight.bold)),
+                                ),
+                              ),
+                            ],
                           ),
                         );
-                      }).toList(),
-                    );
-                  },
-                ),
+                      }),
 
-                const SizedBox(width: 8),
+                      const SizedBox(width: 8),
 
-                // Height Presets Quick Toggle
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
-                  decoration: BoxDecoration(
-                    color: Colors.white.withOpacity(0.03),
-                    borderRadius: BorderRadius.circular(4),
-                    border: Border.all(color: AppColors.glassBorder),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      _buildHeightPresetBtn(180, 'عادي'),
-                      _buildHeightPresetBtn(260, 'متوسط'),
-                      _buildHeightPresetBtn(360, 'عريض'),
+                      // Playback Speed Selector (0.75x - 2.0x)
+                      ValueListenableBuilder<double>(
+                        valueListenable: audioService.playbackRateNotifier,
+                        builder: (context, rate, _) {
+                          return Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [0.75, 1.0, 1.25, 1.5, 2.0].map((r) {
+                              final isSel = (rate - r).abs() < 0.05;
+                              return GestureDetector(
+                                onTap: () => audioService.setPlaybackRate(r),
+                                child: Container(
+                                  margin: const EdgeInsets.only(left: 3),
+                                  padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+                                  decoration: BoxDecoration(
+                                    color: isSel ? AppColors.primaryEmerald.withValues(alpha: 0.2) : Colors.transparent,
+                                    borderRadius: BorderRadius.circular(4),
+                                    border: Border.all(
+                                      color: isSel ? AppColors.primaryEmerald : Colors.transparent,
+                                    ),
+                                  ),
+                                  child: Text(
+                                    '${r}x',
+                                    style: TextStyle(
+                                      fontSize: 10,
+                                      fontWeight: isSel ? FontWeight.bold : FontWeight.normal,
+                                      color: isSel ? AppColors.primaryEmerald : AppColors.textMuted,
+                                    ),
+                                  ),
+                                ),
+                              );
+                            }).toList(),
+                          );
+                        },
+                      ),
+
+                      const SizedBox(width: 8),
+
+                      // Height Presets Quick Toggle
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
+                        decoration: BoxDecoration(
+                          color: Colors.white.withValues(alpha: 0.03),
+                          borderRadius: BorderRadius.circular(4),
+                          border: Border.all(color: AppColors.glassBorder),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            _buildHeightPresetBtn(160, 'عادي'),
+                            _buildHeightPresetBtn(240, 'متوسط'),
+                            _buildHeightPresetBtn(340, 'عريض'),
+                          ],
+                        ),
+                      ),
                     ],
                   ),
+                ),
+
+                const SizedBox(height: 4),
+
+                // Hover Info or Shortcut Hint Strip
+                Row(
+                  textDirection: isRTL ? TextDirection.rtl : TextDirection.ltr,
+                  children: [
+                    Expanded(
+                      child: Text(
+                        _hoverInfoText ??
+                            (alignProvider.activeGranularity == AlignmentGranularity.ayah &&
+                                    alignProvider.currentSegmentIndex != null &&
+                                    alignProvider.currentSegmentIndex! < alignProvider.segments.length
+                                ? () {
+                                    final ayah = alignProvider.segments[alignProvider.currentSegmentIndex!];
+                                    return 'الآية الحالية: ${ayah.ayahNumber} (${_formatTime(ayah.start)} - ${_formatTime(ayah.end)}) • اسحب الحدود للتعديل أو انقر باليمين للخيارات';
+                                  }()
+                                : 'انقر على الموجة للانتقال • عجلة الفأرة للتكبير • انقر باليمين للخيارات'),
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          color: _hoverInfoText != null ? AppColors.textPrimary : AppColors.textMuted,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    const Text(
+                      'Ctrl+S حفظ • Ctrl+G اذهب لآية • M نقل علامة • Space تشغيل',
+                      style: TextStyle(fontSize: 9.5, color: AppColors.textMuted),
+                    ),
+                  ],
                 ),
               ],
             ),
@@ -1689,6 +2213,20 @@ class _WaveformEditorState extends State<WaveformEditor> {
               ),
             ],
           ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildNudgeBtn(String label, double deltaSec, AlignmentProvider alignProvider) {
+    return InkWell(
+      onTap: () => _nudgePlayhead(deltaSec, alignProvider),
+      borderRadius: BorderRadius.circular(4),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+        child: Text(
+          label,
+          style: const TextStyle(fontSize: 9.5, fontFamily: 'monospace', color: AppColors.textSecondary),
         ),
       ),
     );

@@ -53,6 +53,22 @@ class AudioService {
   }
 
   int _loadAudioSessionId = 0;
+  String? _currentLoadedSource;
+  String? get currentLoadedSource => _currentLoadedSource;
+
+  /// إيقاف وتفريغ الجلسة الصوتية الحالية عند تبديل المصحف أو إغلاق الجلسة
+  Future<void> clearSession() async {
+    _snippetTimer?.cancel();
+    _loadAudioSessionId++;
+    _currentLoadedSource = null;
+    try {
+      await _player.stop();
+    } catch (_) {}
+    positionNotifier.value = Duration.zero;
+    durationNotifier.value = Duration.zero;
+    peaksNotifier.value = [];
+    isExtractingNotifier.value = false;
+  }
 
   /// تجهيز نسخة WAV معيارية موحدة للتشغيل المحلي لضمان التطابق الزمني المطلق ومنع أي ترحيل
   Future<String> _ensurePlaybackWav(String source) async {
@@ -133,8 +149,26 @@ class AudioService {
     });
   }
 
-  Future<void> loadAudioSource(String source, {bool isLocal = false}) async {
+  Future<void> loadAudioSource(String source, {bool isLocal = false, bool forceReload = false}) async {
     _snippetTimer?.cancel();
+
+    // إيقاف الصوت السابق وتصفير المؤشر دائماً عند فتح سورة جديدة لمنع تسرب الحالة
+    try {
+      await _player.pause();
+    } catch (_) {}
+    positionNotifier.value = Duration.zero;
+
+    // تجنب إعادة استخراج الموجة إذا كان نفس الملف الصوتي محمّلاً بالفعل (مثل إعادة استيراد JSON فقط)
+    if (!forceReload && _currentLoadedSource == source && peaksNotifier.value.isNotEmpty) {
+      try {
+        await _player.seek(Duration.zero);
+      } catch (_) {}
+      isExtractingNotifier.value = false;
+      return;
+    }
+
+    _currentLoadedSource = source;
+    durationNotifier.value = Duration.zero;
     peaksNotifier.value = [];
     isExtractingNotifier.value = true;
     final currentSession = ++_loadAudioSessionId;
@@ -148,8 +182,11 @@ class AudioService {
       } else {
         await _player.setSource(UrlSource(source));
       }
+      try {
+        await _player.seek(Duration.zero);
+      } catch (_) {}
 
-      // استخراج حقيقي ودقيق للتموجات الصوتية من الإشارة الفيزيائية الموحدة
+      // استخراج حقيقي ودقيق للتموجات الصوتية (مع كاش فوري على القرص)
       final realPeaks = await WaveformExtractor().extractPeaks(effectiveSource, isLocal: isLocal);
       if (currentSession == _loadAudioSessionId) {
         if (realPeaks != null && realPeaks.isNotEmpty) {
@@ -165,6 +202,16 @@ class AudioService {
       if (currentSession == _loadAudioSessionId) {
         isExtractingNotifier.value = false;
       }
+    }
+  }
+
+  /// تشغيل معاينة سريعة حول حدّ زمني (±windowSec) للتحقق الفوري من دقة القص
+  Future<void> playBoundaryPreview(double boundarySec, {double halfWindow = 1.5}) async {
+    final maxSec = totalSeconds > 0 ? totalSeconds : boundarySec + halfWindow;
+    final start = max(0.0, boundarySec - halfWindow);
+    final end = min(maxSec, boundarySec + halfWindow);
+    if (end > start + 0.05) {
+      await playSnippet(start, end);
     }
   }
 

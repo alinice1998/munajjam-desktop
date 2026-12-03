@@ -49,8 +49,8 @@ void main() async {
     await QuranDataService().loadData();
   } catch (_) {}
 
-  // Automatically start silent background server
-  ServerManager().initAndStartServer();
+  // فحص صامت فقط دون إطلاق خادم الذكاء الاصطناعي تلقائياً (يعمل بالطلب لتوفير الذاكرة في وضع المراجعة)
+  ServerManager().checkIfAlreadyRunning();
 
   runApp(const MunajjamApp());
 }
@@ -75,6 +75,10 @@ class _MunajjamAppState extends State<MunajjamApp> with WindowListener {
 
   @override
   void onWindowClose() async {
+    if (!ServerManager().hasRunningOrStartingServer) {
+      await windowManager.destroy();
+      return;
+    }
     final ctx = appNavigatorKey.currentContext;
     if (ctx != null) {
       ExitLoadingDialog.show(ctx, localeCode: _localeCode);

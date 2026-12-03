@@ -209,13 +209,15 @@ class WaveformPainter extends CustomPainter {
   }
 
   void _drawAyahRegions(Canvas canvas, double topY, double height, double startVisibleSec, double endVisibleSec) {
+    double lastLabelEndX = -10000.0;
     for (int i = 0; i < ayahs.length; i++) {
       final a = ayahs[i];
       if (a.end < startVisibleSec || a.start > endVisibleSec) continue;
 
       final startX = a.start * pixelsPerSecond;
       final endX = a.end * pixelsPerSecond;
-      final rect = Rect.fromLTWH(startX, topY, endX - startX, height);
+      final rectWidth = endX - startX;
+      final rect = Rect.fromLTWH(startX, topY, rectWidth, height);
 
       final isActive = i == activeIndex;
       final isLow = a.similarity < ayahThreshold;
@@ -243,53 +245,66 @@ class WaveformPainter extends CustomPainter {
       final isStartHovered = hoveredIndex == i && hoveredIsStart == true;
       final isEndHovered = hoveredIndex == i && hoveredIsStart == false;
 
-      _drawHandle(
-        canvas,
-        startX,
-        topY,
-        height,
-        isStart: true,
-        isHovered: isStartHovered,
-        isDragging: isStartDragging,
-        timeSec: isStartDragging ? (dragTimeSec ?? a.start) : a.start,
-      );
-      _drawHandle(
-        canvas,
-        endX,
-        topY,
-        height,
-        isStart: false,
-        isHovered: isEndHovered,
-        isDragging: isEndDragging,
-        timeSec: isEndDragging ? (dragTimeSec ?? a.end) : a.end,
-      );
+      // رسم المقابض فقط إذا كان عرض المقطع يسمح أو كان المقطع نشطاً/مسحوباً
+      if (rectWidth >= 14 || isActive || isStartDragging || isEndDragging || isStartHovered || isEndHovered) {
+        _drawHandle(
+          canvas,
+          startX,
+          topY,
+          height,
+          isStart: true,
+          isHovered: isStartHovered,
+          isDragging: isStartDragging,
+          timeSec: isStartDragging ? (dragTimeSec ?? a.start) : a.start,
+        );
+        _drawHandle(
+          canvas,
+          endX,
+          topY,
+          height,
+          isStart: false,
+          isHovered: isEndHovered,
+          isDragging: isEndDragging,
+          timeSec: isEndDragging ? (dragTimeSec ?? a.end) : a.end,
+        );
+      }
 
-      final lowSuffix = isLow ? ' (${(a.similarity * 100).toInt()}%)' : '';
+      // إخفاء وتجميع ذكي للشارات المتداخلة عند التصغير (Adaptive Label Culling)
+      if (!isActive && rectWidth < 16) continue;
+      final labelX = startX + 5;
+      if (!isActive && labelX < lastLabelEndX + 4) continue;
+
+      final lowSuffix = (isLow && rectWidth >= 68) ? ' (${(a.similarity * 100).toInt()}%)' : '';
+      final labelText = rectWidth < 42 ? '${a.ayahNumber}' : 'آية ${a.ayahNumber}$lowSuffix';
+
       final tp = TextPainter(
         text: TextSpan(
-          text: 'آية ${a.ayahNumber}$lowSuffix',
+          text: labelText,
           style: TextStyle(
             color: isLow ? const Color(0xFFFECACA) : Colors.white,
-            fontSize: 11,
+            fontSize: rectWidth < 42 ? 9.5 : 11,
             fontWeight: FontWeight.bold,
-            backgroundColor: isLow ? const Color(0xCC991B1B) : Colors.black.withOpacity(0.5),
+            backgroundColor: isLow ? const Color(0xCC991B1B) : Colors.black.withOpacity(0.55),
           ),
         ),
         textDirection: TextDirection.rtl,
       );
-      tp.layout();
-      tp.paint(canvas, Offset(startX + 6, topY + 4));
+      tp.layout(maxWidth: max(18.0, rectWidth - 6));
+      tp.paint(canvas, Offset(labelX, topY + 4));
+      lastLabelEndX = labelX + tp.width;
     }
   }
 
   void _drawBreathRegions(Canvas canvas, double topY, double height, double startVisibleSec, double endVisibleSec) {
+    double lastLabelEndX = -10000.0;
     for (int i = 0; i < breaths.length; i++) {
       final b = breaths[i];
       if (b.endTime < startVisibleSec || b.startTime > endVisibleSec) continue;
 
       final startX = b.startTime * pixelsPerSecond;
       final endX = b.endTime * pixelsPerSecond;
-      final rect = Rect.fromLTWH(startX, topY, endX - startX, height);
+      final rectWidth = endX - startX;
+      final rect = Rect.fromLTWH(startX, topY, rectWidth, height);
 
       final isActive = i == activeIndex;
       final isRep = b.isRepetition;
@@ -324,47 +339,60 @@ class WaveformPainter extends CustomPainter {
       final isStartHovered = hoveredIndex == i && hoveredIsStart == true;
       final isEndHovered = hoveredIndex == i && hoveredIsStart == false;
 
-      _drawHandle(
-        canvas,
-        startX,
-        topY,
-        height,
-        isStart: true,
-        isHovered: isStartHovered,
-        isDragging: isStartDragging,
-        timeSec: isStartDragging ? (dragTimeSec ?? b.startTime) : b.startTime,
-      );
-      _drawHandle(
-        canvas,
-        endX,
-        topY,
-        height,
-        isStart: false,
-        isHovered: isEndHovered,
-        isDragging: isEndDragging,
-        timeSec: isEndDragging ? (dragTimeSec ?? b.endTime) : b.endTime,
-      );
+      if (rectWidth >= 14 || isActive || isStartDragging || isEndDragging || isStartHovered || isEndHovered) {
+        _drawHandle(
+          canvas,
+          startX,
+          topY,
+          height,
+          isStart: true,
+          isHovered: isStartHovered,
+          isDragging: isStartDragging,
+          timeSec: isStartDragging ? (dragTimeSec ?? b.startTime) : b.startTime,
+        );
+        _drawHandle(
+          canvas,
+          endX,
+          topY,
+          height,
+          isStart: false,
+          isHovered: isEndHovered,
+          isDragging: isEndDragging,
+          timeSec: isEndDragging ? (dragTimeSec ?? b.endTime) : b.endTime,
+        );
+      }
 
-      final repSuffix = isRep ? ' 🔁 تكرار' : '';
-      final lowSuffix = isLow ? ' (${(b.similarity * 100).toInt()}%)' : '';
+      if (!isActive && !isRep && rectWidth < 18) continue;
+      final labelX = startX + 5;
+      if (!isActive && labelX < lastLabelEndX + 4) continue;
+
+      final repSuffix = isRep ? ' 🔁' : '';
+      final lowSuffix = (isLow && rectWidth >= 90) ? ' (${(b.similarity * 100).toInt()}%)' : '';
+      final labelText = rectWidth < 52
+          ? '${b.groupIndex}$repSuffix'
+          : (rectWidth < 110
+              ? 'سكتة ${b.groupIndex}$repSuffix'
+              : 'سكتة ${b.groupIndex} (${b.duration.toStringAsFixed(1)}s)$repSuffix$lowSuffix');
+
       final tp = TextPainter(
         text: TextSpan(
-          text: 'سكتة ${b.groupIndex} (${b.duration.toStringAsFixed(1)}s)$repSuffix$lowSuffix',
+          text: labelText,
           style: TextStyle(
             color: isRep
                 ? const Color(0xFFE9D5FF)
                 : (isLow ? const Color(0xFFFECACA) : Colors.white),
-            fontSize: 11,
+            fontSize: rectWidth < 52 ? 9.5 : 11,
             fontWeight: FontWeight.bold,
             backgroundColor: isRep
                 ? const Color(0xCC581C87)
-                : (isLow ? const Color(0xCC991B1B) : Colors.black.withOpacity(0.5)),
+                : (isLow ? const Color(0xCC991B1B) : Colors.black.withOpacity(0.55)),
           ),
         ),
         textDirection: TextDirection.rtl,
       );
-      tp.layout();
-      tp.paint(canvas, Offset(startX + 6, topY + 4));
+      tp.layout(maxWidth: max(18.0, rectWidth - 6));
+      tp.paint(canvas, Offset(labelX, topY + 4));
+      lastLabelEndX = labelX + tp.width;
     }
   }
 

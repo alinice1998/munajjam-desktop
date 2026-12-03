@@ -168,6 +168,11 @@ class QuranDataService {
         return {
           'surahId': detectedSurahId,
           'riwaya': importedRiwaya,
+          'audioSha256': data['audio_sha256']?.toString(),
+          'reciterCode': data['reciter_code']?.toString(),
+          'reciter': data['reciter']?.toString(),
+          'madeBy': data['made_by']?.toString(),
+          'method': data['method']?.toString(),
           'ayahs': ayahs,
           'breathGroups': breaths,
         };
@@ -188,6 +193,11 @@ class QuranDataService {
         return {
           'surahId': surahId,
           'riwaya': importedRiwaya,
+          'audioSha256': data['audio_sha256']?.toString(),
+          'reciterCode': data['reciter_code']?.toString(),
+          'reciter': data['reciter']?.toString(),
+          'madeBy': data['made_by']?.toString(),
+          'method': data['method']?.toString(),
           'ayahs': ayahs,
           'breathGroups': breaths,
         };

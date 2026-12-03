@@ -380,6 +380,31 @@ class _RepetitionsModalState extends State<RepetitionsModal> {
           Row(
             mainAxisAlignment: MainAxisAlignment.end,
             children: [
+              // Dismiss False Positive Button (إلغاء وسم التكرار الكاذب)
+              OutlinedButton.icon(
+                onPressed: () {
+                  final ok = alignProvider.dismissRepetition(item);
+                  if (ok && context.mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(
+                        content: Text('تم إلغاء وسم التكرار وتأكيد سلامة الموضع (اضغط Ctrl+S للحفظ)'),
+                        backgroundColor: AppColors.primaryEmerald,
+                      ),
+                    );
+                  }
+                },
+                icon: const Icon(Icons.verified_rounded, size: 15, color: AppColors.scoreHigh),
+                label: const Text('إلغاء الوسم (سليم)', style: TextStyle(fontSize: 11, color: AppColors.scoreHigh)),
+                style: OutlinedButton.styleFrom(
+                  side: BorderSide(color: AppColors.scoreHigh.withValues(alpha: 0.45)),
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  minimumSize: Size.zero,
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                ),
+              ),
+
+              const SizedBox(width: 8),
+
               // Snippet Play Button
               OutlinedButton.icon(
                 onPressed: () {

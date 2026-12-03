@@ -1,7 +1,7 @@
 name: munajjam_desktop
 description: "منصة منجم للتزمين القرآني الذكي - تطبيق سطح المكتب"
 publish_to: 'none'
-version: 1.0.0+1
+version: 1.0.3+4
 
 environment:
   sdk: ^3.13.0
@@ -19,6 +19,7 @@ dependencies:
   http: ^1.2.2
 
   # Desktop & Filesystem
+  crypto: ^3.0.3
   file_picker: ^8.1.7
   path_provider: ^2.1.5
   path: ^1.9.0

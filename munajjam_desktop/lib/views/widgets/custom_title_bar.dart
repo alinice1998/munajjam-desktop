@@ -156,7 +156,7 @@ class _CustomTitleBarState extends State<CustomTitleBar> with WindowListener {
             border: Border.all(color: AppColors.glassBorder),
           ),
           child: const Text(
-            'v1.0.0',
+            'v1.0.3',
             style: TextStyle(
               fontSize: 10,
               fontFamily: 'monospace',
@@ -167,42 +167,101 @@ class _CustomTitleBarState extends State<CustomTitleBar> with WindowListener {
 
         const SizedBox(width: 8),
 
-        // Hardware Acceleration Indicator Pill
+        // On-Demand AI Server Toggle Button (Start / Starting / Stop)
         ValueListenableBuilder<bool>(
           valueListenable: serverManager.isOnlineNotifier,
           builder: (context, isOnline, _) {
-            return Container(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-              decoration: BoxDecoration(
-                color: isOnline
-                    ? AppColors.primaryEmerald.withValues(alpha: 0.12)
-                    : AppColors.warningAmber.withValues(alpha: 0.12),
-                borderRadius: BorderRadius.circular(4),
-                border: Border.all(
-                  color: isOnline
-                      ? AppColors.primaryEmerald.withValues(alpha: 0.3)
-                      : AppColors.warningAmber.withValues(alpha: 0.3),
-                ),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    Icons.bolt_rounded,
-                    size: 11,
-                    color: isOnline ? AppColors.primaryEmerald : AppColors.warningAmber,
-                  ),
-                  const SizedBox(width: 3),
-                  Text(
-                    isOnline ? 'RTX DirectML' : 'جاري التشغيل...',
-                    style: TextStyle(
-                      fontSize: 10,
-                      fontWeight: FontWeight.bold,
-                      color: isOnline ? AppColors.primaryEmerald : AppColors.warningAmber,
+            return ValueListenableBuilder<bool>(
+              valueListenable: serverManager.isStartingNotifier,
+              builder: (context, isStarting, _) {
+                final Color pillColor;
+                final Color borderColor;
+                final Color fgColor;
+                final String label;
+                final String tooltip;
+
+                if (isOnline) {
+                  pillColor = AppColors.primaryEmerald.withValues(alpha: 0.14);
+                  borderColor = AppColors.primaryEmerald.withValues(alpha: 0.4);
+                  fgColor = AppColors.primaryEmerald;
+                  label = isRTL ? 'خادم التزمين نشط • إيقاف' : 'AI Server On • Stop';
+                  tooltip = isRTL
+                      ? 'خادم الذكاء الاصطناعي يعمل الآن — اضغط لإيقافه وتحرير الذاكرة'
+                      : 'AI server is running — click to stop and free memory';
+                } else if (isStarting) {
+                  pillColor = AppColors.warningAmber.withValues(alpha: 0.14);
+                  borderColor = AppColors.warningAmber.withValues(alpha: 0.4);
+                  fgColor = AppColors.warningAmber;
+                  label = isRTL ? 'جاري تشغيل الخادم...' : 'Starting AI Server...';
+                  tooltip = isRTL
+                      ? 'جاري تحميل نماذج الذكاء الاصطناعي في الذاكرة...'
+                      : 'Loading AI models into memory...';
+                } else {
+                  pillColor = Colors.white.withValues(alpha: 0.05);
+                  borderColor = AppColors.primaryEmerald.withValues(alpha: 0.45);
+                  fgColor = AppColors.textPrimary;
+                  label = isRTL ? 'تشغيل خادم التزمين' : 'Start AI Server';
+                  tooltip = isRTL
+                      ? 'الخادم متوقف لتوفير الموارد في وضع المراجعة — اضغط لتشغيله عند الحاجة للتزمين الآلي'
+                      : 'Server is off to save RAM in review mode — click to start when aligning';
+                }
+
+                return Tooltip(
+                  message: tooltip,
+                  child: Material(
+                    color: Colors.transparent,
+                    child: InkWell(
+                      onTap: isStarting
+                          ? null
+                          : () {
+                              if (isOnline) {
+                                serverManager.stopServer();
+                              } else {
+                                serverManager.initAndStartServer();
+                              }
+                            },
+                      borderRadius: BorderRadius.circular(6),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                        decoration: BoxDecoration(
+                          color: pillColor,
+                          borderRadius: BorderRadius.circular(6),
+                          border: Border.all(color: borderColor),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (isStarting)
+                              SizedBox(
+                                width: 10,
+                                height: 10,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 1.8,
+                                  valueColor: AlwaysStoppedAnimation<Color>(fgColor),
+                                ),
+                              )
+                            else
+                              Icon(
+                                isOnline ? Icons.stop_circle_outlined : Icons.play_arrow_rounded,
+                                size: 13,
+                                color: isOnline ? fgColor : AppColors.primaryEmerald,
+                              ),
+                            const SizedBox(width: 4),
+                            Text(
+                              label,
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.bold,
+                                color: fgColor,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
                     ),
                   ),
-                ],
-              ),
+                );
+              },
             );
           },
         ),

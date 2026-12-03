@@ -60,30 +60,89 @@ class WaveformExtractor {
   }
 
   /// استخراج مصفوفة التموجات الصوتية الحقيقية (بمعدل 100 نقطة لكل ثانية = دقة 10ms)
+  /// مع تخزين مؤقت فائق السرعة على القرص (Disk Peaks Cache) لفتح السور الطويلة فورياً
   Future<List<double>?> extractPeaks(String source, {bool isLocal = true}) async {
     try {
       if (isLocal && !File(source).existsSync()) {
         return null;
       }
 
-      final ffmpegPath = await findFfmpegPath();
-      if (ffmpegPath != null) {
-        final peaks = await _extractWithFfmpeg(source, ffmpegPath);
-        if (peaks != null && peaks.isNotEmpty) {
-          return peaks;
+      // 1. فحص الكاش المحلي للقمم الصوتية (يفتح سورة البقرة في أقل من 5ms!)
+      File? cacheFile;
+      if (isLocal) {
+        cacheFile = await _getPeaksCacheFile(source);
+        if (cacheFile != null && await cacheFile.exists()) {
+          final cached = await _readPeaksCache(cacheFile);
+          if (cached != null && cached.isNotEmpty) {
+            return cached;
+          }
         }
       }
 
-      // في حال تعذر FFmpeg وكان الملف محلياً بصيغة WAV نستخدم المحرك الداخلي
-      if (isLocal && source.toLowerCase().endsWith('.wav')) {
-        return await _extractWavNative(source);
+      List<double>? peaks;
+      final ffmpegPath = await findFfmpegPath();
+      if (ffmpegPath != null) {
+        peaks = await _extractWithFfmpeg(source, ffmpegPath);
       }
 
-      return null;
+      // في حال تعذر FFmpeg وكان الملف محلياً بصيغة WAV نستخدم المحرك الداخلي
+      if ((peaks == null || peaks.isEmpty) && isLocal && source.toLowerCase().endsWith('.wav')) {
+        peaks = await _extractWavNative(source);
+      }
+
+      // 2. حفظ القمم المستخرجة في الكاش للمرات القادمة
+      if (peaks != null && peaks.isNotEmpty && cacheFile != null) {
+        unawaited(_writePeaksCache(cacheFile, peaks));
+      }
+
+      return peaks;
     } catch (e) {
       debugPrint('WaveformExtractor error: $e');
       return null;
     }
+  }
+
+  Future<File?> _getPeaksCacheFile(String source) async {
+    try {
+      final file = File(source);
+      if (!await file.exists()) return null;
+      final stat = await file.stat();
+      final cacheDir = Directory(p.join(Directory.systemTemp.path, 'munajjam_cache'));
+      if (!await cacheDir.exists()) {
+        await cacheDir.create(recursive: true);
+      }
+      final baseName = p.basenameWithoutExtension(source).replaceAll(RegExp(r'[^\w\.-]'), '_');
+      final key = 'peaks_${baseName}_${stat.size}_${stat.modified.millisecondsSinceEpoch}.bin';
+      return File(p.join(cacheDir.path, key));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<List<double>?> _readPeaksCache(File cacheFile) async {
+    try {
+      final bytes = await cacheFile.readAsBytes();
+      if (bytes.length < 4 || bytes.length % 4 != 0) return null;
+      final floats = Float32List.view(bytes.buffer, bytes.offsetInBytes, bytes.lengthInBytes ~/ 4);
+      return List<double>.generate(floats.length, (i) => floats[i], growable: false);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _writePeaksCache(File cacheFile, List<double> peaks) async {
+    try {
+      final floats = Float32List(peaks.length);
+      for (int i = 0; i < peaks.length; i++) {
+        floats[i] = peaks[i];
+      }
+      final tmpFile = File('${cacheFile.path}.tmp');
+      await tmpFile.writeAsBytes(floats.buffer.asUint8List(), flush: false);
+      if (await cacheFile.exists()) {
+        await cacheFile.delete();
+      }
+      await tmpFile.rename(cacheFile.path);
+    } catch (_) {}
   }
 
   /// استخراج حقيقي فائق السرعة عبر تدفق PCM أحادي القناة بتردد 1000Hz

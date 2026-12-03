@@ -6,6 +6,7 @@ import '../../core/theme/app_theme.dart';
 import '../../models/alignment_models.dart';
 import '../../providers/alignment_provider.dart';
 import '../../services/audio_service.dart';
+import '../../services/qa_notes_service.dart';
 
 enum WordScopeFilter {
   allSurah,
@@ -15,8 +16,9 @@ enum WordScopeFilter {
 
 class AyahListView extends StatefulWidget {
   final String localeCode;
+  final FocusNode? jumpFocusNode;
 
-  const AyahListView({super.key, this.localeCode = 'ar'});
+  const AyahListView({super.key, this.localeCode = 'ar', this.jumpFocusNode});
 
   @override
   State<AyahListView> createState() => _AyahListViewState();
@@ -29,14 +31,20 @@ class _AyahListViewState extends State<AyahListView> {
   final Map<int, GlobalKey> _breathKeys = {};
   final ScrollController _ayahScrollController = ScrollController();
   final ScrollController _breathScrollController = ScrollController();
+  final TextEditingController _jumpController = TextEditingController();
+  late final FocusNode _internalJumpFocusNode;
   int? _lastPinnedAyahIndex;
   int? _lastPinnedBreathIndex;
   AlignmentGranularity? _lastGranularity;
+  int _lastSessionRevision = -1;
   WordScopeFilter _wordScopeFilter = WordScopeFilter.allSurah;
+
+  FocusNode get _jumpFocus => widget.jumpFocusNode ?? _internalJumpFocusNode;
 
   @override
   void initState() {
     super.initState();
+    _internalJumpFocusNode = FocusNode();
     AudioService().positionNotifier.addListener(_onPositionChanged);
   }
 
@@ -45,7 +53,114 @@ class _AyahListViewState extends State<AyahListView> {
     AudioService().positionNotifier.removeListener(_onPositionChanged);
     _ayahScrollController.dispose();
     _breathScrollController.dispose();
+    _jumpController.dispose();
+    _internalJumpFocusNode.dispose();
     super.dispose();
+  }
+
+  void _handleJumpSubmit(String raw, AlignmentProvider alignProvider) {
+    final numVal = int.tryParse(raw.trim());
+    if (numVal == null) return;
+    if (alignProvider.activeGranularity == AlignmentGranularity.breath) {
+      final bg = alignProvider.jumpToBreathNumber(numVal);
+      if (bg != null) {
+        final idx = alignProvider.currentBreathIndex;
+        if (idx != null) _scrollToBreath(idx, force: true);
+        _jumpController.clear();
+        _jumpFocus.unfocus();
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('لا توجد سكتة رقم $numVal في هذه السورة'), backgroundColor: AppColors.warningAmber),
+        );
+      }
+    } else {
+      final seg = alignProvider.jumpToAyahNumber(numVal);
+      if (seg != null) {
+        final idx = alignProvider.currentSegmentIndex;
+        if (idx != null) _scrollToAyah(idx, force: true);
+        _jumpController.clear();
+        _jumpFocus.unfocus();
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('لا توجد آية رقم $numVal في هذه السورة'), backgroundColor: AppColors.warningAmber),
+        );
+      }
+    }
+  }
+
+  void _showQuickNoteDialog(AlignmentProvider alignProvider, AyahSegment ayah) {
+    final ctrl = TextEditingController();
+    String tag = 'recurring';
+    showDialog(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlgState) => Directionality(
+          textDirection: TextDirection.rtl,
+          child: AlertDialog(
+            backgroundColor: AppColors.surfaceCard,
+            title: Text('ملاحظة مراجعة — آية ${ayah.ayahNumber}', style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
+            content: SizedBox(
+              width: 400,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      ChoiceChip(
+                        label: const Text('خطأ متكرر', style: TextStyle(fontSize: 11)),
+                        selected: tag == 'recurring',
+                        selectedColor: AppColors.dangerRed.withValues(alpha: 0.3),
+                        onSelected: (_) => setDlgState(() => tag = 'recurring'),
+                      ),
+                      const SizedBox(width: 8),
+                      ChoiceChip(
+                        label: const Text('حالة فردية', style: TextStyle(fontSize: 11)),
+                        selected: tag == 'single',
+                        selectedColor: AppColors.warningAmber.withValues(alpha: 0.3),
+                        onSelected: (_) => setDlgState(() => tag = 'single'),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: ctrl,
+                    maxLines: 3,
+                    autofocus: true,
+                    decoration: const InputDecoration(
+                      hintText: 'اكتب ملاحظة حول الموضع...',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
+              ElevatedButton(
+                onPressed: () async {
+                  await QaNotesService().addNote(
+                    surahId: alignProvider.selectedSurahId,
+                    ayahNumber: ayah.ayahNumber,
+                    timestamp: ayah.start,
+                    tag: tag,
+                    note: ctrl.text,
+                  );
+                  if (ctx.mounted) Navigator.pop(ctx);
+                  if (mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text('تم حفظ الملاحظة في ملاحظات الختمة'), backgroundColor: AppColors.primaryEmerald),
+                    );
+                  }
+                },
+                style: ElevatedButton.styleFrom(backgroundColor: AppColors.primaryEmerald),
+                child: const Text('حفظ', style: TextStyle(color: Colors.white)),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   void _onPositionChanged() {
@@ -257,7 +372,23 @@ class _AyahListViewState extends State<AyahListView> {
 
     final activeGranularity = alignProvider.activeGranularity;
 
-    // مزامنة التبديل بين التبويبات (تثبيت فوري للآية أو النَّفَس الحالي في الأعلى)
+    // 0. إعادة ضبط كاملة عند تحميل سورة جديدة (حل تسرب موضع التمرير والمفاتيح بين السور)
+    if (_lastSessionRevision != alignProvider.sessionRevision) {
+      _lastSessionRevision = alignProvider.sessionRevision;
+      _expandedAyahIndex = null;
+      _lastPinnedAyahIndex = 0;
+      _lastPinnedBreathIndex = 0;
+      _ayahKeys.clear();
+      _breathKeys.clear();
+      _wordScopeFilter = WordScopeFilter.allSurah;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        if (_ayahScrollController.hasClients) _ayahScrollController.jumpTo(0.0);
+        if (_breathScrollController.hasClients) _breathScrollController.jumpTo(0.0);
+      });
+    }
+
+    // 1. مزامنة التبديل بين التبويبات (تثبيت فوري للآية أو النَّفَس الحالي في الأعلى)
     if (_lastGranularity != activeGranularity) {
       _lastGranularity = activeGranularity;
       _lastPinnedAyahIndex = null;
@@ -273,8 +404,8 @@ class _AyahListViewState extends State<AyahListView> {
       }
     }
 
-    // مزامنة التمرير والتثبيت بالأعلى أثناء التشغيل المستمر
-    if (_pinToTop && audioService.isPlaying) {
+    // 2. مزامنة ثلاثية دائمة (سواء أثناء التشغيل المستمر أو عند النقر على الموجة أثناء التوقف المؤقت!)
+    if (_pinToTop) {
       final curSeg = alignProvider.currentSegmentIndex;
       final curBreath = alignProvider.currentBreathIndex;
       if (activeGranularity == AlignmentGranularity.ayah &&
@@ -407,24 +538,47 @@ class _AyahListViewState extends State<AyahListView> {
 
                   const Spacer(),
 
-                  // Arrow Navigation Hint
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                    decoration: BoxDecoration(
-                      color: Colors.white.withOpacity(0.04),
-                      borderRadius: BorderRadius.circular(6),
-                      border: Border.all(color: AppColors.glassBorder),
-                    ),
-                    child: const Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(Icons.unfold_more_rounded, size: 13, color: AppColors.textMuted),
-                        SizedBox(width: 4),
-                        Text(
-                          '▲ / ▼ للتنقل',
-                          style: TextStyle(fontSize: 10, color: AppColors.textMuted),
-                        ),
-                      ],
+                  // Jump to Ayah / Breath Input (Ctrl+G)
+                  Tooltip(
+                    message: activeGranularity == AlignmentGranularity.breath
+                        ? 'القفز المباشر إلى رقم سكتة (Ctrl+G)'
+                        : 'القفز المباشر إلى رقم آية (Ctrl+G)',
+                    child: Container(
+                      width: 118,
+                      height: 30,
+                      padding: const EdgeInsets.symmetric(horizontal: 6),
+                      decoration: BoxDecoration(
+                        color: AppColors.surfaceDark,
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: AppColors.primaryEmerald.withValues(alpha: 0.4)),
+                      ),
+                      child: Row(
+                        children: [
+                          const Icon(Icons.tag_rounded, size: 13, color: AppColors.primaryEmerald),
+                          const SizedBox(width: 4),
+                          Expanded(
+                            child: TextField(
+                              controller: _jumpController,
+                              focusNode: _jumpFocus,
+                              keyboardType: TextInputType.number,
+                              inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                              onSubmitted: (val) => _handleJumpSubmit(val, alignProvider),
+                              style: const TextStyle(fontSize: 11.5, color: Colors.white, fontWeight: FontWeight.bold),
+                              decoration: InputDecoration(
+                                hintText: activeGranularity == AlignmentGranularity.breath ? 'سكتة #' : 'آية # (Ctrl+G)',
+                                hintStyle: const TextStyle(fontSize: 10, color: AppColors.textMuted),
+                                border: InputBorder.none,
+                                isDense: true,
+                                contentPadding: EdgeInsets.zero,
+                              ),
+                            ),
+                          ),
+                          InkWell(
+                            onTap: () => _handleJumpSubmit(_jumpController.text, alignProvider),
+                            child: const Icon(Icons.arrow_circle_left_rounded, size: 15, color: AppColors.primaryEmerald),
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                 ],
@@ -573,8 +727,8 @@ class _AyahListViewState extends State<AyahListView> {
                               textDirection: isRTL ? TextDirection.rtl : TextDirection.ltr,
                               children: [
                                 Text(
-                                  '${ayah.start.toStringAsFixed(2)}s - ${ayah.end.toStringAsFixed(2)}s (${ayah.duration.toStringAsFixed(2)}s)',
-                                  style: const TextStyle(fontSize: 11, fontFamily: 'monospace', color: AppColors.textMuted),
+                                  'البداية: ${ayah.start.toStringAsFixed(2)}s  •  النهاية: ${ayah.end.toStringAsFixed(2)}s  •  المدة: ${ayah.duration.toStringAsFixed(2)}s',
+                                  style: const TextStyle(fontSize: 10.5, fontFamily: 'monospace', color: AppColors.textMuted),
                                 ),
                                 Container(
                                   padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
@@ -650,6 +804,17 @@ class _AyahListViewState extends State<AyahListView> {
                     ),
 
                     const Spacer(),
+
+                    // Bookmark / QA Note button
+                    Tooltip(
+                      message: 'إضافة ملاحظة مراجعة لهذه الآية',
+                      child: IconButton(
+                        onPressed: () => _showQuickNoteDialog(alignProvider, ayah),
+                        icon: const Icon(Icons.bookmark_add_outlined, size: 15, color: AppColors.warningAmber),
+                        padding: const EdgeInsets.symmetric(horizontal: 4),
+                        constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
+                      ),
+                    ),
 
                     // Expand Words Toggle
                     if (ayah.words.isNotEmpty)

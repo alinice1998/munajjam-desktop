@@ -1,9 +1,11 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:provider/provider.dart';
 import '../../core/localization/app_locale.dart';
+import '../../core/server_manager.dart';
 import '../../core/theme/app_theme.dart';
 import '../../models/batch_alignment_item.dart';
 import '../../models/surah_model.dart';
@@ -16,22 +18,47 @@ class BatchAlignmentModal extends StatefulWidget {
 
   const BatchAlignmentModal({super.key, this.localeCode = 'ar'});
 
+  /// فتح النافذة مع منع الإغلاق العرضي بالنقر خارجها
+  static Future<void> show(BuildContext context, {String localeCode = 'ar'}) {
+    return showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => BatchAlignmentModal(localeCode: localeCode),
+    );
+  }
+
   @override
   State<BatchAlignmentModal> createState() => _BatchAlignmentModalState();
 }
 
 class _BatchAlignmentModalState extends State<BatchAlignmentModal> {
+  static double _savedScrollOffset = 0.0;
   final BatchAlignmentService _batchService = BatchAlignmentService();
+  final ScrollController _tableScrollController = ScrollController();
+  final TextEditingController _searchController = TextEditingController();
+  String _searchQuery = '';
+  String _statusFilter = 'all'; // all | ready | pending | reviewed | error
 
   @override
   void initState() {
     super.initState();
     _batchService.addListener(_onServiceUpdate);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_tableScrollController.hasClients && _savedScrollOffset > 0) {
+        final maxScroll = _tableScrollController.position.maxScrollExtent;
+        _tableScrollController.jumpTo(_savedScrollOffset.clamp(0.0, maxScroll));
+      }
+    });
   }
 
   @override
   void dispose() {
+    if (_tableScrollController.hasClients) {
+      _savedScrollOffset = _tableScrollController.offset;
+    }
     _batchService.removeListener(_onServiceUpdate);
+    _tableScrollController.dispose();
+    _searchController.dispose();
     super.dispose();
   }
 
@@ -44,7 +71,16 @@ class _BatchAlignmentModalState extends State<BatchAlignmentModal> {
       dialogTitle: 'اختر مجلد الختمة أو مجلد التلاوات',
     );
     if (folderPath != null && mounted) {
+      final previousFolder = _batchService.currentFolderPath;
+      _savedScrollOffset = 0.0;
       await _batchService.loadFolder(folderPath);
+      if (mounted && previousFolder != null && previousFolder != folderPath) {
+        // تفريغ الجلسة السابقة بالخلفية عند تبديل مجلد الختمة لمنع اللبس بين الختمات
+        final alignProvider = context.read<AlignmentProvider>();
+        if (alignProvider.segments.isNotEmpty && !alignProvider.hasUnsavedChanges) {
+          await alignProvider.clearSession();
+        }
+      }
     }
   }
 
@@ -57,6 +93,7 @@ class _BatchAlignmentModalState extends State<BatchAlignmentModal> {
     );
     if (result != null && result.paths.isNotEmpty && mounted) {
       final validPaths = result.paths.whereType<String>().toList();
+      _savedScrollOffset = 0.0;
       _batchService.loadFiles(validPaths);
     }
   }
@@ -72,20 +109,29 @@ class _BatchAlignmentModalState extends State<BatchAlignmentModal> {
       final success = await alignProvider.importAlignmentFromJson(
         jsonString: jsonString,
         audioPath: item.audioPath,
+        jsonPath: item.outputJsonPath,
+        khatmaName: _batchService.khatmaDisplayName,
         overrideSurahId: item.surahId,
       );
 
-      if (File(item.audioPath).existsSync()) {
-        await AudioService().loadAudioSource(item.audioPath, isLocal: true);
-      }
-
       if (mounted) {
         if (success) {
-          Navigator.of(context).pop(); // إغلاق نافذة الدفعة للعودة إلى المحرر
+          // إغلاق فوري للنافذة قبل بدء تحميل الصوت والموجة لمنع تجمّد النافذة لـ 8-10 ثوانٍ!
+          Navigator.of(context).pop();
+          if (File(item.audioPath).existsSync()) {
+            unawaited(AudioService().loadAudioSource(item.audioPath, isLocal: true));
+          }
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
-              content: Text('تم فتح تزمين ${item.surahName} في المحرر بنجاح'),
+              content: Text('تم فتح تزمين ${item.surahName} في المحرر (${alignProvider.lastIntegrityNote ?? "جاهز"})'),
               backgroundColor: AppColors.primaryEmerald,
+            ),
+          );
+        } else {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(alignProvider.lastImportError ?? 'فشل فك ملف JSON للسورة'),
+              backgroundColor: AppColors.dangerRed,
             ),
           );
         }
@@ -203,12 +249,46 @@ class _BatchAlignmentModalState extends State<BatchAlignmentModal> {
                 ),
                 const SizedBox(height: 2),
                 const Text(
-                  'تزمين مجلد تلاوات كامل سورة بسورة وحفظ ملفات الـ JSON تلقائياً في الخلفية مع منع نوم الحاسوب',
-                  style: TextStyle(fontSize: 12, color: AppColors.textSecondary),
+                  'فحص تلقائي للسور المزمنة مسبقاً • يُحفظ الفهرس (khatmah_manifest.json) خارج alignments/ لسهولة الرفع بـ Ctrl+A',
+                  style: TextStyle(fontSize: 11.5, color: AppColors.textSecondary),
                 ),
               ],
             ),
           ),
+          Tooltip(
+            message: 'تصغير النافذة للخلفية (تستمر المعالجة والمراجعة ويمكنك العودة في أي وقت)',
+            child: Material(
+              color: AppColors.glassCard,
+              borderRadius: BorderRadius.circular(10),
+              child: InkWell(
+                onTap: () => Navigator.of(context).pop(),
+                borderRadius: BorderRadius.circular(10),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: AppColors.glassBorder),
+                  ),
+                  child: const Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.picture_in_picture_alt_rounded, size: 15, color: AppColors.primaryTeal),
+                      SizedBox(width: 6),
+                      Text(
+                        'تصغير للخلفية',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                          color: AppColors.textPrimary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(width: 6),
           IconButton(
             onPressed: () => Navigator.of(context).pop(),
             icon: const Icon(Icons.close_rounded, color: AppColors.textSecondary, size: 20),
@@ -518,11 +598,103 @@ class _BatchAlignmentModalState extends State<BatchAlignmentModal> {
   }
 
   Widget _buildQueueTable(bool isRTL) {
-    final items = _batchService.items;
+    final allItems = _batchService.items;
     final isRunning = _batchService.isRunning;
+
+    final filteredIndexed = <({int originalIndex, BatchAlignmentItem item})>[];
+    final q = _searchQuery.trim().toLowerCase();
+    for (int i = 0; i < allItems.length; i++) {
+      final item = allItems[i];
+      if (_statusFilter == 'ready' && !item.isDone) continue;
+      if (_statusFilter == 'pending' && item.status != BatchItemStatus.pending) continue;
+      if (_statusFilter == 'reviewed' && !item.isReviewed) continue;
+      if (_statusFilter == 'error' && item.status != BatchItemStatus.error) continue;
+      if (q.isNotEmpty) {
+        final match = item.surahName.toLowerCase().contains(q) ||
+            item.surahId.toString() == q ||
+            item.fileName.toLowerCase().contains(q);
+        if (!match) continue;
+      }
+      filteredIndexed.add((originalIndex: i, item: item));
+    }
+
+    final readyCount = allItems.where((i) => i.isDone).length;
+    final reviewedCount = allItems.where((i) => i.isReviewed).length;
 
     return Column(
       children: [
+        // Search & Filter Bar
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
+          color: AppColors.surfaceCard.withValues(alpha: 0.35),
+          child: Row(
+            textDirection: isRTL ? TextDirection.rtl : TextDirection.ltr,
+            children: [
+              SizedBox(
+                width: 240,
+                height: 32,
+                child: TextField(
+                  controller: _searchController,
+                  onChanged: (v) => setState(() => _searchQuery = v),
+                  style: const TextStyle(fontSize: 12, color: Colors.white),
+                  decoration: InputDecoration(
+                    hintText: 'بحث باسم السورة أو رقمها...',
+                    hintStyle: const TextStyle(fontSize: 11, color: AppColors.textMuted),
+                    prefixIcon: const Icon(Icons.search_rounded, size: 16, color: AppColors.textMuted),
+                    suffixIcon: _searchQuery.isNotEmpty
+                        ? IconButton(
+                            icon: const Icon(Icons.clear_rounded, size: 14, color: AppColors.textMuted),
+                            onPressed: () {
+                              _searchController.clear();
+                              setState(() => _searchQuery = '');
+                            },
+                          )
+                        : null,
+                    filled: true,
+                    fillColor: AppColors.surfaceDark,
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 10),
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(8), borderSide: const BorderSide(color: AppColors.glassBorder)),
+                    enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(8), borderSide: const BorderSide(color: AppColors.glassBorder)),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              _buildFilterPill('all', 'الكل (${allItems.length})'),
+              const SizedBox(width: 6),
+              _buildFilterPill('ready', 'جاهز للمعاينة ($readyCount)'),
+              const SizedBox(width: 6),
+              _buildFilterPill('pending', 'قيد الانتظار (${allItems.length - readyCount})'),
+              const SizedBox(width: 6),
+              _buildFilterPill('reviewed', 'تمت مراجعتها ($reviewedCount)'),
+              if (_batchService.errorCount > 0) ...[
+                const SizedBox(width: 6),
+                _buildFilterPill('error', 'أخطاء (${_batchService.errorCount})'),
+              ],
+            ],
+          ),
+        ),
+
+        // MP3 Missing Length Header Warning Banner (Xing/Info/Padding)
+        if (_batchService.mp3WarningCount > 0)
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 7),
+            color: AppColors.warningAmber.withValues(alpha: 0.12),
+            child: Row(
+              textDirection: isRTL ? TextDirection.rtl : TextDirection.ltr,
+              children: [
+                const Icon(Icons.warning_amber_rounded, size: 16, color: AppColors.warningAmber),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'تنبيه: ${_batchService.mp3WarningCount} ملف MP3 بلا ترويسة طول (Xing/Info). التزمين داخل منجّم دقيق، لكن المتصفحات والمشغّلات قد تُظهر ترحيلًا — يُنصح بالتزمين على WAV ثم التحويل برقيم 2 أو إضافة الترويسة دون إعادة ترميز.',
+                    style: const TextStyle(fontSize: 11, color: AppColors.warningAmber, fontWeight: FontWeight.w600),
+                  ),
+                ),
+              ],
+            ),
+          ),
+
         // Table Header
         Container(
           padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
@@ -533,8 +705,8 @@ class _BatchAlignmentModalState extends State<BatchAlignmentModal> {
               SizedBox(
                 width: 32,
                 child: Checkbox(
-                  value: _batchService.selectedCount == items.length,
-                  tristate: _batchService.selectedCount > 0 && _batchService.selectedCount < items.length,
+                  value: _batchService.selectedCount == allItems.length,
+                  tristate: _batchService.selectedCount > 0 && _batchService.selectedCount < allItems.length,
                   onChanged: isRunning ? null : (v) => _batchService.toggleSelectAll(v ?? false),
                 ),
               ),
@@ -556,7 +728,7 @@ class _BatchAlignmentModalState extends State<BatchAlignmentModal> {
                 child: Text('حالة التزمين والتقدم', style: TextStyle(fontSize: 11, color: AppColors.textMuted)),
               ),
               const SizedBox(
-                width: 110,
+                width: 120,
                 child: Text('إجراء', textAlign: TextAlign.center, style: TextStyle(fontSize: 11, color: AppColors.textMuted)),
               ),
             ],
@@ -567,16 +739,43 @@ class _BatchAlignmentModalState extends State<BatchAlignmentModal> {
 
         // Table Rows
         Expanded(
-          child: ListView.separated(
-            itemCount: items.length,
-            separatorBuilder: (_, __) => const Divider(color: AppColors.glassBorder, height: 1),
-            itemBuilder: (context, index) {
-              final item = items[index];
-              return _buildItemRow(item, index, isRTL, isRunning);
-            },
-          ),
+          child: filteredIndexed.isEmpty
+              ? const Center(child: Text('لا توجد سور مطابقة للبحث أو التصفية', style: TextStyle(color: AppColors.textMuted, fontSize: 13)))
+              : ListView.separated(
+                  controller: _tableScrollController,
+                  itemCount: filteredIndexed.length,
+                  separatorBuilder: (_, __) => const Divider(color: AppColors.glassBorder, height: 1),
+                  itemBuilder: (context, idx) {
+                    final entry = filteredIndexed[idx];
+                    return _buildItemRow(entry.item, entry.originalIndex, isRTL, isRunning);
+                  },
+                ),
         ),
       ],
+    );
+  }
+
+  Widget _buildFilterPill(String id, String label) {
+    final sel = _statusFilter == id;
+    return InkWell(
+      onTap: () => setState(() => _statusFilter = id),
+      borderRadius: BorderRadius.circular(6),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+        decoration: BoxDecoration(
+          color: sel ? AppColors.primaryEmerald.withValues(alpha: 0.2) : AppColors.surfaceDark,
+          borderRadius: BorderRadius.circular(6),
+          border: Border.all(color: sel ? AppColors.primaryEmerald : AppColors.glassBorder),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 10.5,
+            fontWeight: sel ? FontWeight.bold : FontWeight.normal,
+            color: sel ? AppColors.primaryEmerald : AppColors.textSecondary,
+          ),
+        ),
+      ),
     );
   }
 
@@ -626,6 +825,13 @@ class _BatchAlignmentModalState extends State<BatchAlignmentModal> {
                     ),
                   ),
                 ),
+                if (item.mp3Inspection?.hasWarning == true) ...[
+                  const SizedBox(width: 4),
+                  Tooltip(
+                    message: '${item.mp3Inspection!.warningTitleAr}\n${item.mp3Inspection!.warningDetailsAr}',
+                    child: const Icon(Icons.warning_amber_rounded, size: 15, color: AppColors.warningAmber),
+                  ),
+                ],
               ],
             ),
           ),
@@ -778,13 +984,26 @@ class _BatchAlignmentModalState extends State<BatchAlignmentModal> {
         );
 
       case BatchItemStatus.skipped:
-        return const Row(
+        return Row(
           children: [
-            Icon(Icons.skip_next_rounded, size: 14, color: AppColors.accentCyan),
-            SizedBox(width: 6),
-            Text(
-              'تم التخطي (موجود مسبقاً)',
-              style: TextStyle(fontSize: 11.5, color: AppColors.accentCyan),
+            Icon(
+              item.isReviewed ? Icons.verified_rounded : Icons.check_circle_outline_rounded,
+              size: 14,
+              color: item.isReviewed ? AppColors.scoreHigh : AppColors.accentCyan,
+            ),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(
+                item.isEditedInSession
+                    ? 'تم التعديل والحفظ ✓'
+                    : (item.isReviewed ? 'تمت المراجعة ✓' : 'موجود مسبقاً (جاهز للمعاينة)'),
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 11.5,
+                  color: item.isReviewed ? AppColors.scoreHigh : AppColors.accentCyan,
+                  fontWeight: item.isReviewed ? FontWeight.bold : FontWeight.normal,
+                ),
+              ),
             ),
           ],
         );
@@ -930,7 +1149,24 @@ class _BatchAlignmentModalState extends State<BatchAlignmentModal> {
                     ],
                   ),
                   child: ElevatedButton.icon(
-                    onPressed: hasItems ? () => _batchService.startBatch() : null,
+                    onPressed: hasItems
+                        ? () {
+                            final server = ServerManager();
+                            if (!server.isOnline) {
+                              if (!server.isStarting) {
+                                server.initAndStartServer();
+                              }
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(
+                                  content: Text('جاري تشغيل خادم التزمين الآن... انتظر ثوانٍ حتى يصبح نشطًا ثم ابدأ التزمين الجماعي.'),
+                                  backgroundColor: AppColors.warningAmber,
+                                ),
+                              );
+                              return;
+                            }
+                            _batchService.startBatch();
+                          }
+                        : null,
                     icon: const Icon(Icons.play_arrow_rounded, color: Colors.white, size: 18),
                     label: Text(
                       AppLocale.get(context, 'startBatch', localeCode: widget.localeCode),

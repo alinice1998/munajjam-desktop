@@ -283,3 +283,78 @@ class ReviewItemDetail {
 
   double get duration => (endTime - timestamp).clamp(0.0, double.infinity);
 }
+
+enum BoundaryIssueType {
+  nonZeroStart,
+  gap,
+  overlap,
+  shortDuration,
+}
+
+class BoundaryIssue {
+  final int ayahNumber;
+  final double timestamp;
+  final BoundaryIssueType type;
+  final String titleAr;
+  final String detailsAr;
+  final bool isError;
+
+  BoundaryIssue({
+    required this.ayahNumber,
+    required this.timestamp,
+    required this.type,
+    required this.titleAr,
+    required this.detailsAr,
+    this.isError = false,
+  });
+}
+
+class QaNoteItem {
+  final String id;
+  final int surahId;
+  final String surahName;
+  final int ayahNumber;
+  final double timestamp;
+  String tag; // 'recurring' | 'single' | 'reviewed'
+  String note;
+  bool isResolved;
+  final DateTime createdAt;
+
+  QaNoteItem({
+    required this.id,
+    required this.surahId,
+    required this.surahName,
+    required this.ayahNumber,
+    required this.timestamp,
+    this.tag = 'single',
+    this.note = '',
+    this.isResolved = false,
+    DateTime? createdAt,
+  }) : createdAt = createdAt ?? DateTime.now();
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'surah_id': surahId,
+        'surah_name': surahName,
+        'ayah_number': ayahNumber,
+        'timestamp': double.parse(timestamp.toStringAsFixed(3)),
+        'tag': tag,
+        'note': note,
+        'is_resolved': isResolved,
+        'created_at': createdAt.toIso8601String(),
+      };
+
+  factory QaNoteItem.fromJson(Map<String, dynamic> json) {
+    return QaNoteItem(
+      id: (json['id'] ?? DateTime.now().microsecondsSinceEpoch.toString()).toString(),
+      surahId: (json['surah_id'] as num?)?.toInt() ?? 1,
+      surahName: (json['surah_name'] ?? '').toString(),
+      ayahNumber: (json['ayah_number'] as num?)?.toInt() ?? 1,
+      timestamp: (json['timestamp'] as num?)?.toDouble() ?? 0.0,
+      tag: (json['tag'] ?? 'single').toString(),
+      note: (json['note'] ?? '').toString(),
+      isResolved: json['is_resolved'] == true,
+      createdAt: DateTime.tryParse((json['created_at'] ?? '').toString()) ?? DateTime.now(),
+    );
+  }
+}

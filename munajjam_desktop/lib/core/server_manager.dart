@@ -36,11 +36,27 @@ class ServerManager {
   Timer? _healthCheckTimer;
 
   final ValueNotifier<bool> isOnlineNotifier = ValueNotifier<bool>(false);
-  final ValueNotifier<String> statusMessageNotifier = ValueNotifier<String>('جاري التهيئة...');
+  final ValueNotifier<bool> isStartingNotifier = ValueNotifier<bool>(false);
+  final ValueNotifier<String> statusMessageNotifier = ValueNotifier<String>('الخادم متوقف (وضع المراجعة الخفيف)');
   final ValueNotifier<HardwareStatus?> hardwareStatusNotifier = ValueNotifier<HardwareStatus?>(null);
 
   String get serverUrl => _serverUrl;
   bool get isOnline => _isOnline;
+  bool get isStarting => _isStarting;
+  bool get hasRunningOrStartingServer => _isOnline || _isStarting || _serverProcess != null;
+
+  /// فحص صامت عند بدء التطبيق لمعرفة إن كان هناك خادم يعمل بالفعل دون تشغيل أي عملية جديدة
+  Future<bool> checkIfAlreadyRunning() async {
+    final currentlyOnline = await checkHealth();
+    if (currentlyOnline) {
+      statusMessageNotifier.value = 'الخادم متصل ونشط';
+      _startPeriodicHealthCheck();
+      await detectHardwareAndModels();
+      return true;
+    }
+    statusMessageNotifier.value = 'الخادم متوقف (اضغط تشغيل عند الحاجة للتزمين)';
+    return false;
+  }
 
   String _resolveAppRootDir() {
     try {
@@ -62,12 +78,14 @@ class ServerManager {
   Future<void> initAndStartServer({String? serverScriptPath}) async {
     if (_isStarting || _isOnline) return;
     _isStarting = true;
+    isStartingNotifier.value = true;
 
     // Check if server is already running
     final currentlyOnline = await checkHealth();
     if (currentlyOnline) {
       _isOnline = true;
       _isStarting = false;
+      isStartingNotifier.value = false;
       isOnlineNotifier.value = true;
       statusMessageNotifier.value = 'الخادم متصل ونشط';
       _startPeriodicHealthCheck();
@@ -156,8 +174,11 @@ class ServerManager {
       statusMessageNotifier.value = 'خطأ في تشغيل الخادم: $e';
     } finally {
       _isStarting = false;
-      _startPeriodicHealthCheck();
-      await detectHardwareAndModels();
+      isStartingNotifier.value = false;
+      if (_isOnline) {
+        _startPeriodicHealthCheck();
+        await detectHardwareAndModels();
+      }
     }
   }
 
@@ -240,6 +261,10 @@ class ServerManager {
     _healthCheckTimer?.cancel();
     _healthCheckTimer = null;
 
+    if (!_isOnline && !_isStarting && _serverProcess == null) {
+      return;
+    }
+
     final pidToKill = _serverProcess?.pid;
 
     try {
@@ -254,16 +279,17 @@ class ServerManager {
       _serverProcess = null;
     } catch (_) {}
 
-    if (Platform.isWindows && pidToKill != null) {
+    if (pidToKill != null) {
       try {
-        await Process.run('taskkill', ['/F', '/PID', pidToKill.toString()]);
+        Process.killPid(pidToKill, ProcessSignal.sigkill);
       } catch (_) {}
     }
 
     _isOnline = false;
     _isStarting = false;
     isOnlineNotifier.value = false;
-    statusMessageNotifier.value = 'تم إيقاف الخادم';
+    isStartingNotifier.value = false;
+    statusMessageNotifier.value = 'الخادم متوقف (اضغط تشغيل عند الحاجة للتزمين)';
   }
 
   void dispose() {

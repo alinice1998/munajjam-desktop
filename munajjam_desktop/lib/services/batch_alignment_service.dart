@@ -7,6 +7,8 @@ import 'package:path/path.dart' as p;
 import '../models/batch_alignment_item.dart';
 import '../models/surah_model.dart';
 import 'aligner_api_service.dart';
+import 'audio_file_inspector.dart';
+import 'qa_notes_service.dart';
 import 'quran_data_service.dart';
 import 'windows_power_service.dart';
 
@@ -49,6 +51,14 @@ class BatchAlignmentService extends ChangeNotifier {
   int get completedCount => _items.where((i) => i.status == BatchItemStatus.completed).length;
   int get skippedCount => _items.where((i) => i.status == BatchItemStatus.skipped).length;
   int get errorCount => _items.where((i) => i.status == BatchItemStatus.error).length;
+  int get mp3WarningCount => _items.where((i) => i.mp3Inspection?.hasWarning == true).length;
+  String? get detectedReciterCode {
+    for (final item in _items) {
+      final code = item.raqimMetadata?.reciterCode;
+      if (code != null && code.isNotEmpty) return code;
+    }
+    return null;
+  }
 
   double get overallProgress {
     if (_items.isEmpty) return 0.0;
@@ -96,7 +106,81 @@ class BatchAlignmentService extends ChangeNotifier {
 
   void setSaveInSubfolder(bool val) {
     _saveInSubfolder = val;
+    _refreshExistingJsonStates();
     notifyListeners();
+  }
+
+  /// اسم الختمة/المجلد الحالي للعرض في الشريط العلوي
+  String? get khatmaDisplayName {
+    if (_currentFolderPath == null) return null;
+    final base = p.basename(_currentFolderPath!);
+    // إذا كان اسم المجلد عاماً مثل 128 أو mp3، نعرض اسم المجلد الأب معه
+    if (RegExp(r'^(mp3|wav|128|64|320|audio)$', caseSensitive: false).hasMatch(base)) {
+      final parent = p.basename(p.dirname(_currentFolderPath!));
+      if (parent.isNotEmpty) return '$parent / $base';
+    }
+    return base;
+  }
+
+  /// السور الجاهزة للمعاينة في الختمة الحالية
+  List<BatchAlignmentItem> get previewableItems =>
+      _items.where((i) => i.isDone && i.outputJsonPath != null && File(i.outputJsonPath!).existsSync()).toList();
+
+  BatchAlignmentItem? getNextPreviewableItem(int currentSurahId) {
+    final ready = previewableItems;
+    if (ready.isEmpty) return null;
+    final idx = ready.indexWhere((i) => i.surahId == currentSurahId);
+    if (idx >= 0 && idx < ready.length - 1) return ready[idx + 1];
+    return ready.firstWhere((i) => i.surahId > currentSurahId, orElse: () => ready.first);
+  }
+
+  BatchAlignmentItem? getPrevPreviewableItem(int currentSurahId) {
+    final ready = previewableItems;
+    if (ready.isEmpty) return null;
+    final idx = ready.indexWhere((i) => i.surahId == currentSurahId);
+    if (idx > 0) return ready[idx - 1];
+    for (int i = ready.length - 1; i >= 0; i--) {
+      if (ready[i].surahId < currentSurahId) return ready[i];
+    }
+    return ready.last;
+  }
+
+  void markSurahEditedAndSaved(int surahId) {
+    for (final item in _items) {
+      if (item.surahId == surahId) {
+        item.isEditedInSession = true;
+        item.isReviewed = true;
+      }
+    }
+    notifyListeners();
+  }
+
+  void toggleSurahReviewed(int surahId) {
+    for (final item in _items) {
+      if (item.surahId == surahId) {
+        item.isReviewed = !item.isReviewed;
+      }
+    }
+    notifyListeners();
+  }
+
+  /// فحص وجود ملفات التزمين JSON تلقائياً لتفعيل زر «معاينة بالمحرر» فوراً بدون تشغيل الدفعة
+  void _refreshExistingJsonStates() {
+    for (final item in _items) {
+      if (item.status == BatchItemStatus.processing || item.status == BatchItemStatus.completed) continue;
+      final targetPath = getTargetJsonPath(item);
+      if (File(targetPath).existsSync()) {
+        item.status = BatchItemStatus.skipped;
+        item.progress = 100;
+        item.outputJsonPath = targetPath;
+        item.progressMessage = 'موجود مسبقاً (جاهز للمعاينة)';
+      } else if (item.status == BatchItemStatus.skipped) {
+        item.status = BatchItemStatus.pending;
+        item.progress = 0;
+        item.outputJsonPath = null;
+        item.progressMessage = 'قيد الانتظار';
+      }
+    }
   }
 
   void setShutdownWhenDone(bool val) {
@@ -153,14 +237,27 @@ class BatchAlignmentService extends ChangeNotifier {
 
   void _loadFilesInternal(List<String> filePaths) {
     _items = [];
+    final detectedRiwayas = <String>{};
     for (final filePath in filePaths) {
-      final (surahId, surahName) = SurahFileNameDetector.detectSurah(filePath);
+      final raqim = AudioFileInspector.parseRaqimFileName(filePath);
+      final (surahId, surahName) = raqim?.surahNumber != null
+          ? (raqim!.surahNumber!, getSurahById(raqim.surahNumber!).nameArabic)
+          : SurahFileNameDetector.detectSurah(filePath);
+      if (raqim?.supportedLegacyRiwaya != null) {
+        detectedRiwayas.add(raqim!.supportedLegacyRiwaya!);
+      }
       _items.add(BatchAlignmentItem(
         audioPath: filePath,
         fileName: p.basename(filePath),
         surahId: surahId,
         surahName: surahName,
+        raqimMetadata: raqim,
       ));
+    }
+
+    // إذا اتفقت كل ملفات «رقيم» في المجلد على رواية واحدة مدعومة، نضبطها تلقائياً
+    if (detectedRiwayas.length == 1) {
+      _riwaya = detectedRiwayas.first;
     }
 
     // فرز الملفات حسب رقم السورة ثم اسم الملف
@@ -169,8 +266,30 @@ class BatchAlignmentService extends ChangeNotifier {
       return cmp != 0 ? cmp : a.fileName.compareTo(b.fileName);
     });
 
+    // فحص ملفات التزمين الموجودة تلقائياً لتفعيل المعاينة الفورية دون تشغيل الدفعة
+    _refreshExistingJsonStates();
+    // تحميل ملاحظات الجودة المرتبطة بهذا المجلد تلقائياً
+    unawaited(QaNotesService().loadForFolder(_currentFolderPath));
+    // فحص ترويسات MP3 في الخلفية بسرعة فائقة
+    unawaited(_inspectBatchMp3Headers(List<BatchAlignmentItem>.from(_items)));
+
     _currentIndex = -1;
     notifyListeners();
+  }
+
+  Future<void> _inspectBatchMp3Headers(List<BatchAlignmentItem> snapshot) async {
+    bool changed = false;
+    for (final item in snapshot) {
+      if (!_items.contains(item)) return;
+      if (p.extension(item.audioPath).toLowerCase() != '.mp3') continue;
+      final inspection = await AudioFileInspector.inspectMp3Header(item.audioPath);
+      if (!_items.contains(item)) return;
+      item.mp3Inspection = inspection;
+      if (inspection.hasWarning) changed = true;
+    }
+    if (changed) {
+      notifyListeners();
+    }
   }
 
   void clear() {
@@ -338,12 +457,21 @@ class BatchAlignmentService extends ChangeNotifier {
       targetDir.createSync(recursive: true);
     }
 
+    item.audioSha256 ??= await AudioFileInspector.computeFileSha256(item.audioPath);
     final exportData = {
-      ...QuranMetadata.exportAlignment(riwaya: _riwaya,
-        surahNumber: item.surahId, ayahs: mergedAyahs, breaths: breaths),
+      ...QuranMetadata.exportAlignment(
+        riwaya: _riwaya,
+        surahNumber: item.surahId,
+        ayahs: mergedAyahs,
+        breaths: breaths,
+        audioSha256: item.audioSha256,
+        audioFile: item.fileName,
+        reciterCode: item.raqimMetadata?.reciterCode,
+        madeBy: 'munajjam',
+        method: 'tool',
+        alignmentEngine: _method,
+      ),
       'surah_name': item.surahName,
-      'audio_file': item.fileName,
-      'method': _method,
     };
 
     final jsonContent = const JsonEncoder.withIndent('  ').convert(exportData);
@@ -357,30 +485,30 @@ class BatchAlignmentService extends ChangeNotifier {
     _tickerTimer?.cancel();
     WindowsPowerService.allowSleep();
 
-    // حفظ تقرير الفهرس الشامل khatmah_manifest.json
+    // حفظ تقرير الفهرس الشامل khatmah_manifest.json في المجلد الأب للختمة (خارج مجلد alignments/
+    // حتى يحتوي alignments/ على ملفات الـ 114 سورة فقط ويكون جاهزاً للرفع الجماعي بـ Ctrl+A)
     if (_currentFolderPath != null && Directory(_currentFolderPath!).existsSync()) {
-      final manifestDir = _saveInSubfolder
-          ? p.join(_currentFolderPath!, 'alignments')
-          : _currentFolderPath!;
-      if (!Directory(manifestDir).existsSync()) {
-        Directory(manifestDir).createSync(recursive: true);
-      }
-
-      final manifestPath = p.join(manifestDir, 'khatmah_manifest.json');
+      final manifestPath = p.join(_currentFolderPath!, 'khatmah_manifest.json');
       final manifestData = {
         'title': 'Munajjam Khatmah Alignment Manifest',
         'generated_at': DateTime.now().toIso8601String(),
         ...QuranMetadata.describe(_riwaya),
-        'method': _method,
+        'alignment_engine': _method,
+        if (detectedReciterCode != null) 'reciter_code': detectedReciterCode,
         'total_files': _items.length,
         'completed': completedCount,
         'skipped': skippedCount,
         'errors': errorCount,
+        'mp3_missing_header_count': mp3WarningCount,
         'total_elapsed_seconds': _totalElapsed.inSeconds,
         'items': _items.map((i) => {
               'surah_number': i.surahId,
               'surah_name': i.surahName,
               'file_name': i.fileName,
+              if (i.audioSha256 != null) 'audio_sha256': i.audioSha256,
+              if (i.raqimMetadata?.reciterCode != null)
+                'reciter_code': i.raqimMetadata!.reciterCode,
+              if (i.mp3Inspection?.hasWarning == true) 'mp3_missing_header': true,
               'status': i.status.name,
               'json_file': i.outputJsonPath != null ? p.basename(i.outputJsonPath!) : null,
               'elapsed_seconds': i.elapsed?.inSeconds,

@@ -1,9 +1,14 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'package:flutter/foundation.dart';
+import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/alignment_models.dart';
 import '../models/surah_model.dart';
+import '../services/audio_file_inspector.dart';
 import '../services/audio_service.dart';
+import '../services/batch_alignment_service.dart';
 import '../services/quran_data_service.dart';
 import '../services/quran_metadata.dart';
 
@@ -95,15 +100,33 @@ class AlignmentProvider extends ChangeNotifier {
 
   int? _currentSegmentIndex;
   int? _currentBreathIndex;
-  String _saveStatus = 'idle'; // idle, saving, saved, error
+  String _saveStatus = 'idle'; // idle, unsaved, saving, saved, error
   bool _isLocalSession = false;
   String? _localAudioPath;
+  String? _currentJsonPath;
+  bool _hasUnsavedChanges = false;
+  int _sessionRevision = 0;
+  String? _khatmaName;
+  String? _lastImportError;
+  String? _lastIntegrityNote;
+  String? _audioSha256;
+  String? _reciterCode;
+  String _madeBy = 'munajjam';
+  String _timingMethod = 'tool';
+  RaqimMetadata? _raqimMetadata;
+  Mp3HeaderInspection? _mp3HeaderInspection;
 
   String _repetitionMode = 'visual'; // visual (show badges), final_take (skip repeated takes)
 
   // Getters
   int get selectedSurahId => _selectedSurahId;
   String get reciterName => _reciterName;
+  String? get reciterCode => _reciterCode;
+  String? get audioSha256 => _audioSha256;
+  String get madeBy => _madeBy;
+  String get timingMethod => _timingMethod;
+  RaqimMetadata? get raqimMetadata => _raqimMetadata;
+  Mp3HeaderInspection? get mp3HeaderInspection => _mp3HeaderInspection;
   String get riwaya => _riwaya;
   String get repetitionMode => _repetitionMode;
   AlignmentGranularity get activeGranularity => _activeGranularity;
@@ -114,6 +137,12 @@ class AlignmentProvider extends ChangeNotifier {
   String get saveStatus => _saveStatus;
   bool get isLocalSession => _isLocalSession;
   String? get localAudioPath => _localAudioPath;
+  String? get currentJsonPath => _currentJsonPath;
+  bool get hasUnsavedChanges => _hasUnsavedChanges;
+  int get sessionRevision => _sessionRevision;
+  String? get khatmaName => _khatmaName;
+  String? get lastImportError => _lastImportError;
+  String? get lastIntegrityNote => _lastIntegrityNote;
   SurahInfo get currentSurah => getSurahById(_selectedSurahId);
 
   double get averageSimilarity {
@@ -594,24 +623,252 @@ class AlignmentProvider extends ChangeNotifier {
     }
   }
 
+  Future<void> clearSession() async {
+    await AudioService().clearSession();
+    _segments = [];
+    _breathGroups = [];
+    _originalSegments = [];
+    _originalBreathGroups = [];
+    _currentSegmentIndex = null;
+    _currentBreathIndex = null;
+    _localAudioPath = null;
+    _currentJsonPath = null;
+    _hasUnsavedChanges = false;
+    _saveStatus = 'idle';
+    _reciterName = '';
+    _reciterCode = null;
+    _audioSha256 = null;
+    _madeBy = 'munajjam';
+    _timingMethod = 'tool';
+    _raqimMetadata = null;
+    _mp3HeaderInspection = null;
+    _khatmaName = null;
+    _lastIntegrityNote = null;
+    _sessionRevision++;
+    notifyListeners();
+  }
+
+  /// القفز المباشر إلى رقم آية محدد مع مزامنة القنوات الثلاث
+  AyahSegment? jumpToAyahNumber(int ayahNumber) {
+    final idx = _segments.indexWhere((s) => s.ayahNumber == ayahNumber);
+    if (idx == -1) return null;
+    selectAyah(idx);
+    AudioService().seek(_segments[idx].start);
+    return _segments[idx];
+  }
+
+  /// القفز المباشر إلى رقم سكتة محدد مع مزامنة القنوات الثلاث
+  BreathGroup? jumpToBreathNumber(int groupIndex) {
+    final idx = _breathGroups.indexWhere((b) => b.groupIndex == groupIndex);
+    if (idx == -1) return null;
+    selectBreath(idx);
+    AudioService().seek(_breathGroups[idx].startTime);
+    return _breathGroups[idx];
+  }
+
+  /// إلغاء وسم التكرار الكاذب (Dismiss False Positive) وتحديث حالة الحفظ
+  bool dismissRepetition(RepetitionDetail item) {
+    bool changed = false;
+    if (item.isWord) {
+      for (int i = 0; i < _segments.length; i++) {
+        final seg = _segments[i];
+        if (item.ayahNumber != null && seg.ayahNumber != item.ayahNumber) continue;
+        final updatedWords = List<WordSegment>.from(seg.words);
+        bool segChanged = false;
+        for (int w = 0; w < updatedWords.length; w++) {
+          final word = updatedWords[w];
+          if (word.isRepetition && (word.start - item.timestamp).abs() < 0.08) {
+            updatedWords[w] = word.copyWith(isRepetition: false, repetitionType: null);
+            segChanged = true;
+            changed = true;
+          }
+        }
+        if (segChanged) {
+          _segments[i] = seg.copyWith(words: updatedWords);
+        }
+      }
+      // تحديث الكلمة المطابقة داخل breathGroups كذلك
+      for (int i = 0; i < _breathGroups.length; i++) {
+        final bg = _breathGroups[i];
+        for (int w = 0; w < bg.words.length; w++) {
+          final bw = bg.words[w];
+          if (bw.isRepetition && (bw.start - item.timestamp).abs() < 0.08) {
+            bg.words[w] = bw.copyWith(isRepetition: false, repetitionType: null);
+          }
+        }
+      }
+    } else {
+      for (int i = 0; i < _breathGroups.length; i++) {
+        final bg = _breathGroups[i];
+        if (bg.isRepetition && (bg.startTime - item.timestamp).abs() < 0.08) {
+          bg.isRepetition = false;
+          bg.repetitionType = null;
+          changed = true;
+        }
+      }
+    }
+
+    if (changed) {
+      _markUnsaved();
+      notifyListeners();
+    }
+    return changed;
+  }
+
+  /// إلغاء وسم التكرار عند توقيت محدد (من قائمة النقر بالزر الأيمن على الموجة)
+  bool dismissRepetitionAtTime(double clickSec) {
+    bool changed = false;
+    for (int i = 0; i < _breathGroups.length; i++) {
+      final bg = _breathGroups[i];
+      if (bg.isRepetition && clickSec >= bg.startTime - 0.05 && clickSec <= bg.endTime + 0.05) {
+        bg.isRepetition = false;
+        bg.repetitionType = null;
+        changed = true;
+      }
+    }
+    for (int i = 0; i < _segments.length; i++) {
+      final seg = _segments[i];
+      if (clickSec < seg.start - 0.05 || clickSec > seg.end + 0.05) continue;
+      final updatedWords = List<WordSegment>.from(seg.words);
+      bool segChanged = false;
+      for (int w = 0; w < updatedWords.length; w++) {
+        final word = updatedWords[w];
+        if (word.isRepetition && clickSec >= word.start - 0.05 && clickSec <= word.end + 0.05) {
+          updatedWords[w] = word.copyWith(isRepetition: false, repetitionType: null);
+          segChanged = true;
+          changed = true;
+        }
+      }
+      if (segChanged) {
+        _segments[i] = seg.copyWith(words: updatedWords);
+      }
+    }
+    if (changed) {
+      _markUnsaved();
+      notifyListeners();
+    }
+    return changed;
+  }
+
+  /// فاحص سلامة الحدود الهيكلي التلقائي (Boundary QA Validator)
+  List<BoundaryIssue> get boundaryIssues {
+    final issues = <BoundaryIssue>[];
+    if (_segments.isEmpty) return issues;
+
+    final first = _segments.first;
+    if (first.start > 3.0) {
+      issues.add(BoundaryIssue(
+        ayahNumber: first.ayahNumber,
+        timestamp: first.start,
+        type: BoundaryIssueType.nonZeroStart,
+        titleAr: 'بداية متأخرة للآية الأولى',
+        detailsAr: 'تبدأ الآية ${first.ayahNumber} عند ${first.start.toStringAsFixed(2)}s (قد يكون هناك استعاذة أو بسملة أو إزاحة).',
+        isError: false,
+      ));
+    }
+
+    for (int i = 0; i < _segments.length; i++) {
+      final seg = _segments[i];
+      if (seg.duration < 0.35) {
+        issues.add(BoundaryIssue(
+          ayahNumber: seg.ayahNumber,
+          timestamp: seg.start,
+          type: BoundaryIssueType.shortDuration,
+          titleAr: 'مدة آية قصيرة بشكل شاذ',
+          detailsAr: 'الآية ${seg.ayahNumber} مدتها ${seg.duration.toStringAsFixed(2)}s فقط (${seg.start.toStringAsFixed(2)}s - ${seg.end.toStringAsFixed(2)}s).',
+          isError: true,
+        ));
+      }
+      if (i < _segments.length - 1) {
+        final next = _segments[i + 1];
+        final diff = next.start - seg.end;
+        if (diff < -0.02) {
+          issues.add(BoundaryIssue(
+            ayahNumber: next.ayahNumber,
+            timestamp: next.start,
+            type: BoundaryIssueType.overlap,
+            titleAr: 'تداخل بين آيتين متتاليتين',
+            detailsAr: 'تداخل بمقدار ${(-diff).toStringAsFixed(2)}s بين نهاية آية ${seg.ayahNumber} وبداية آية ${next.ayahNumber}.',
+            isError: true,
+          ));
+        } else if (diff > 0.35) {
+          issues.add(BoundaryIssue(
+            ayahNumber: next.ayahNumber,
+            timestamp: seg.end,
+            type: BoundaryIssueType.gap,
+            titleAr: 'فجوة زمنية بين آيتين',
+            detailsAr: 'فجوة بمقدار ${diff.toStringAsFixed(2)}s بين نهاية آية ${seg.ayahNumber} وبداية آية ${next.ayahNumber}.',
+            isError: false,
+          ));
+        }
+      }
+    }
+    return issues;
+  }
+
+  /// إصلاح سريع لجميع التداخلات والفجوات بين حدود الآيات مع الحفاظ على تزامن الكلمات والسكتات
+  int fixBoundaryOverlapsAndGaps() {
+    int fixed = 0;
+    for (int i = 0; i < _segments.length - 1; i++) {
+      final diff = _segments[i + 1].start - _segments[i].end;
+      if (diff < -0.005 || (diff > 0.005 && diff < 1.5)) {
+        final mid = double.parse(((_segments[i].end + _segments[i + 1].start) / 2).toStringAsFixed(3));
+        if (mid > _segments[i].start + 0.05 && mid < _segments[i + 1].end - 0.05) {
+          updateAyahSegment(i, end: mid);
+          updateAyahSegment(i + 1, start: mid);
+          fixed++;
+        }
+      }
+    }
+    return fixed;
+  }
+
   Future<void> applyAlignmentResult({
     required List<AyahSegment> ayahs,
     required List<BreathGroup> breaths,
     required int surahId,
     String? reciterName,
+    String? reciterCode,
+    String? audioSha256,
+    String? madeBy,
+    String? method,
     String? audioPath,
+    String? jsonPath,
+    String? khatmaName,
     bool preserveText = false,
   }) async {
     _alignmentRiwaya = _riwaya;
     _selectedSurahId = surahId;
+    final raqim = audioPath != null ? AudioFileInspector.parseRaqimFileName(audioPath) : null;
+    _raqimMetadata = raqim;
+    _reciterCode = (reciterCode != null && reciterCode.trim().isNotEmpty)
+        ? reciterCode.trim()
+        : raqim?.reciterCode;
+    _audioSha256 = (audioSha256 != null && audioSha256.trim().isNotEmpty)
+        ? audioSha256.trim()
+        : null;
+    _madeBy = (madeBy != null && madeBy.trim().isNotEmpty) ? madeBy.trim() : 'munajjam';
+    _timingMethod = (method != null && method.trim().isNotEmpty) ? method.trim() : 'tool';
+    _mp3HeaderInspection = null;
+
     if (reciterName != null && reciterName.trim().isNotEmpty) {
       _reciterName = reciterName.trim();
+    } else if (_reciterCode != null && _reciterCode!.isNotEmpty) {
+      _reciterName = _reciterCode!;
     } else if (audioPath != null) {
       final name = audioPath.split(RegExp(r'[\\/]')).last;
       _reciterName = name.replaceAll(RegExp(r'\.[^.]+$'), '');
     }
+    if (khatmaName != null) {
+      _khatmaName = khatmaName;
+    } else {
+      _khatmaName = BatchAlignmentService().khatmaDisplayName;
+    }
     _isLocalSession = true;
     _localAudioPath = audioPath;
+    _currentJsonPath = jsonPath;
+    _hasUnsavedChanges = false;
+    _saveStatus = 'idle';
 
     // Merge Quran text
     final quranText = await QuranDataService().getSurahAyahs(
@@ -621,6 +878,17 @@ class AlignmentProvider extends ChangeNotifier {
     _segments = preserveText
         ? ayahs
         : QuranDataService().mergeQuranTextIntoSegments(ayahs, quranText);
+
+    // فحص سلامة النص (التحقق من عدد الآيات وعدم وجود فقد نصي)
+    if (quranText.isNotEmpty) {
+      if (_segments.length == quranText.length) {
+        _lastIntegrityNote = 'سلامة النص: مكتمل (${_segments.length}/${quranText.length} آية — الفقد النصي: صفر)';
+      } else {
+        _lastIntegrityNote = 'تنبيه: عدد الآيات المحمّلة (${_segments.length}) يختلف عن عدد آيات السورة (${quranText.length})';
+      }
+    } else {
+      _lastIntegrityNote = null;
+    }
 
     if (breaths.isNotEmpty) {
       _breathGroups = breaths;
@@ -643,36 +911,98 @@ class AlignmentProvider extends ChangeNotifier {
     _originalSegments = _segments.map((s) => s.copyWith()).toList();
     _originalBreathGroups = _breathGroups.map((b) => b.copyWith()).toList();
 
-    _currentSegmentIndex = 0;
-    _currentBreathIndex = 0;
+    _currentSegmentIndex = _segments.isNotEmpty ? 0 : null;
+    _currentBreathIndex = _breathGroups.isNotEmpty ? 0 : null;
+    _sessionRevision++;
+    final revision = _sessionRevision;
     notifyListeners();
+
+    if (audioPath != null && audioPath.isNotEmpty) {
+      unawaited(_inspectLocalAudioMetadata(audioPath, revision));
+    }
   }
 
-  /// استيراد التزمين مباشرة من ملف JSON (يدعم صيغ متنوعة منها segments و munajjam)
+  /// فحص الملف الصوتي المحلي بالخلفية لحساب بصمة SHA256 وفحص ترويسة MP3
+  Future<void> _inspectLocalAudioMetadata(String audioPath, int revision) async {
+    final inspection = await AudioFileInspector.inspectMp3Header(audioPath);
+    if (revision != _sessionRevision) return;
+    _mp3HeaderInspection = inspection;
+    notifyListeners();
+
+    final sha = await AudioFileInspector.computeFileSha256(audioPath);
+    if (revision != _sessionRevision) return;
+    if (sha != null && sha.isNotEmpty) {
+      _audioSha256 = sha;
+      notifyListeners();
+    }
+  }
+
+  /// ضمان حساب بصمة SHA256 قبل الحفظ أو التصدير إذا كان الملف الصوتي متاحاً محلياً
+  Future<void> ensureAudioSha256() async {
+    if (_audioSha256 != null && _audioSha256!.isNotEmpty) return;
+    if (_localAudioPath == null || _localAudioPath!.isEmpty) return;
+    final sha = await AudioFileInspector.computeFileSha256(_localAudioPath!);
+    if (sha != null && sha.isNotEmpty) {
+      _audioSha256 = sha;
+    }
+  }
+
+  /// استيراد التزمين مباشرة من ملف JSON مع تحقق مسبق وتشخيص واضح للأخطاء
   Future<bool> importAlignmentFromJson({
     required String jsonString,
     String? audioPath,
+    String? jsonPath,
+    String? khatmaName,
     int? overrideSurahId,
   }) async {
+    _lastImportError = null;
+    if (jsonString.trim().isEmpty) {
+      _lastImportError = 'ملف الـ JSON فارغ تماماً.';
+      notifyListeners();
+      return false;
+    }
+
     final parsed = QuranDataService().parseAlignmentJson(
       jsonString,
       defaultSurahId: overrideSurahId ?? _selectedSurahId,
     );
 
-    if (parsed == null) return false;
+    if (parsed == null) {
+      _lastImportError = 'تعذر قراءة ملف التزمين. تأكد أن الملف ليس ملف manifest وأنه يحتوي على قائمة ayahs أو segments صالحة.';
+      notifyListeners();
+      return false;
+    }
     final importedRiwaya = parsed['riwaya'] as String?;
     if (importedRiwaya != null) _riwaya = importedRiwaya;
 
     final ayahs = parsed['ayahs'] as List<AyahSegment>;
+    if (ayahs.isEmpty) {
+      _lastImportError = 'تم قراءة الملف لكنه لا يحتوي على أي آيات (0 آية — تم تجنب الفشل الصامت).';
+      notifyListeners();
+      return false;
+    }
     final breaths = parsed['breathGroups'] as List<BreathGroup>;
     final surahId = parsed['surahId'] as int;
+    final bool sameSurahAsOpen = surahId == _selectedSurahId;
+    final String? effectiveAudioPath =
+        audioPath ?? (sameSurahAsOpen ? _localAudioPath : null);
+    if (effectiveAudioPath == null && _localAudioPath != null) {
+      unawaited(AudioService().clearSession());
+    }
 
     await applyAlignmentResult(
       ayahs: ayahs,
       breaths: breaths,
       surahId: surahId,
-      reciterName: _reciterName.isNotEmpty ? _reciterName : null,
-      audioPath: audioPath ?? _localAudioPath,
+      reciterName: (parsed['reciter'] as String?) ??
+          (sameSurahAsOpen && _reciterName.isNotEmpty ? _reciterName : null),
+      reciterCode: parsed['reciterCode'] as String?,
+      audioSha256: parsed['audioSha256'] as String?,
+      madeBy: parsed['madeBy'] as String?,
+      method: parsed['method'] as String?,
+      audioPath: effectiveAudioPath,
+      jsonPath: jsonPath,
+      khatmaName: khatmaName,
       preserveText: true,
     );
 
@@ -940,27 +1270,21 @@ class AlignmentProvider extends ChangeNotifier {
 
       if (isStartOfFirst) {
         if (formattedTime < _breathGroups.first.endTime - 0.05) {
-          _breathGroups.first.startTime = formattedTime;
-          _breathGroups.first.duration = _breathGroups.first.endTime - _breathGroups.first.startTime;
+          updateBreathGroup(0, start: formattedTime, syncLinked: true);
         }
       } else if (isEndOfLast) {
         if (formattedTime > _breathGroups.last.startTime + 0.05) {
-          _breathGroups.last.endTime = formattedTime;
-          _breathGroups.last.duration = _breathGroups.last.endTime - _breathGroups.last.startTime;
+          updateBreathGroup(_breathGroups.length - 1, end: formattedTime, syncLinked: true);
         }
       } else if (bestIndex >= 0 && bestIndex < _breathGroups.length - 1) {
         final prev = _breathGroups[bestIndex];
         final next = _breathGroups[bestIndex + 1];
         if (formattedTime > prev.startTime + 0.05 && formattedTime < next.endTime - 0.05) {
-          prev.endTime = formattedTime;
-          prev.duration = prev.endTime - prev.startTime;
-          next.startTime = formattedTime;
-          next.duration = next.endTime - next.startTime;
+          updateBreathGroup(bestIndex, end: formattedTime, syncLinked: true);
+          updateBreathGroup(bestIndex + 1, start: formattedTime, syncLinked: true);
         }
       }
 
-      _triggerSaveIndicator();
-      notifyListeners();
       return true;
     } else if (_activeGranularity == AlignmentGranularity.ayah) {
       if (_segments.isEmpty) return false;
@@ -996,23 +1320,21 @@ class AlignmentProvider extends ChangeNotifier {
 
       if (isStartOfFirst) {
         if (formattedTime < _segments.first.end - 0.05) {
-          _segments.first = _segments.first.copyWith(start: formattedTime);
+          updateAyahSegment(0, start: formattedTime, syncLinked: true);
         }
       } else if (isEndOfLast) {
         if (formattedTime > _segments.last.start + 0.05) {
-          _segments.last = _segments.last.copyWith(end: formattedTime);
+          updateAyahSegment(_segments.length - 1, end: formattedTime, syncLinked: true);
         }
       } else if (bestIndex >= 0 && bestIndex < _segments.length - 1) {
         final prev = _segments[bestIndex];
         final next = _segments[bestIndex + 1];
         if (formattedTime > prev.start + 0.05 && formattedTime < next.end - 0.05) {
-          _segments[bestIndex] = prev.copyWith(end: formattedTime);
-          _segments[bestIndex + 1] = next.copyWith(start: formattedTime);
+          updateAyahSegment(bestIndex, end: formattedTime, syncLinked: true);
+          updateAyahSegment(bestIndex + 1, start: formattedTime, syncLinked: true);
         }
       }
 
-      _triggerSaveIndicator();
-      notifyListeners();
       return true;
     } else {
       int? foundAyahIdx;
@@ -1140,28 +1462,96 @@ class AlignmentProvider extends ChangeNotifier {
     notifyListeners();
   }
 
+  void _markUnsaved() {
+    _hasUnsavedChanges = true;
+    _saveStatus = 'unsaved';
+    if (_timingMethod == 'tool') {
+      _timingMethod = 'tool+manual';
+    }
+  }
+
   void _triggerSaveIndicator() {
-    _saveStatus = 'saved';
+    _markUnsaved();
     notifyListeners();
-    Future.delayed(const Duration(seconds: 2), () {
-      _saveStatus = 'idle';
+  }
+
+  /// الاسم الافتراضي الموحد لملف التصدير (يحافظ على اسم الملف الأصلي أو النمط القياسي 003_آل_عمران.json)
+  String getDefaultExportFileName() {
+    if (_currentJsonPath != null && _currentJsonPath!.isNotEmpty) {
+      return p.basename(_currentJsonPath!);
+    }
+    final surahPad = _selectedSurahId.toString().padLeft(3, '0');
+    final safeName = currentSurah.nameArabic.replaceAll(' ', '_');
+    return '${surahPad}_$safeName.json';
+  }
+
+  /// الحفظ المباشر (Ctrl+S) فوق نفس ملف JSON المفتوح بدون نافذة Save As
+  Future<bool> saveInPlace() async {
+    if (_currentJsonPath == null || _currentJsonPath!.isEmpty || _segments.isEmpty) {
+      return false;
+    }
+    try {
+      _saveStatus = 'saving';
       notifyListeners();
+
+      await ensureAudioSha256();
+      final jsonString = generateExportJson();
+      final file = File(_currentJsonPath!);
+      await file.writeAsString(jsonString, encoding: utf8);
+
+      _hasUnsavedChanges = false;
+      _saveStatus = 'saved';
+      BatchAlignmentService().markSurahEditedAndSaved(_selectedSurahId);
+      notifyListeners();
+
+      Future.delayed(const Duration(seconds: 3), () {
+        if (!_hasUnsavedChanges && _saveStatus == 'saved') {
+          _saveStatus = 'idle';
+          notifyListeners();
+        }
+      });
+      return true;
+    } catch (e) {
+      debugPrint('saveInPlace error: $e');
+      _saveStatus = 'error';
+      notifyListeners();
+      return false;
+    }
+  }
+
+  /// تحديث المسار وحالة الحفظ بعد التصدير اليدوي عبر Save As
+  void markSavedToPath(String path) {
+    _currentJsonPath = path;
+    _hasUnsavedChanges = false;
+    _saveStatus = 'saved';
+    BatchAlignmentService().markSurahEditedAndSaved(_selectedSurahId);
+    notifyListeners();
+    Future.delayed(const Duration(seconds: 3), () {
+      if (!_hasUnsavedChanges && _saveStatus == 'saved') {
+        _saveStatus = 'idle';
+        notifyListeners();
+      }
     });
   }
 
-  String generateExportJson() {
+  String generateExportJson({bool minified = false}) {
     final exportData = {
       ...QuranMetadata.exportAlignment(
         riwaya: _alignmentRiwaya ?? _riwaya,
         surahNumber: _selectedSurahId,
         ayahs: _segments,
         breaths: _breathGroups,
+        audioSha256: _audioSha256,
+        audioFile: _localAudioPath?.split(RegExp(r'[\\/]')).last,
+        reciterCode: _reciterCode,
+        madeBy: _madeBy,
+        method: _timingMethod,
       ),
       'surah_name': currentSurah.nameArabic,
       if (_reciterName.isNotEmpty) 'reciter': _reciterName,
-      if (_localAudioPath != null)
-        'audio_file': _localAudioPath!.split(RegExp(r'[\\/]')).last,
     };
-    return const JsonEncoder.withIndent('  ').convert(exportData);
+    return minified
+        ? jsonEncode(exportData)
+        : const JsonEncoder.withIndent('  ').convert(exportData);
   }
 }

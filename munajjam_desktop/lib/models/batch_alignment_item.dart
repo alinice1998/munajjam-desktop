@@ -1,4 +1,5 @@
 import 'package:path/path.dart' as p;
+import '../services/audio_file_inspector.dart';
 import 'surah_model.dart';
 
 enum BatchItemStatus {
@@ -21,6 +22,11 @@ class BatchAlignmentItem {
   String? errorMessage;
   Duration? elapsed;
   bool isSelected;
+  bool isReviewed;
+  bool isEditedInSession;
+  RaqimMetadata? raqimMetadata;
+  Mp3HeaderInspection? mp3Inspection;
+  String? audioSha256;
 
   BatchAlignmentItem({
     required this.audioPath,
@@ -34,6 +40,11 @@ class BatchAlignmentItem {
     this.errorMessage,
     this.elapsed,
     this.isSelected = true,
+    this.isReviewed = false,
+    this.isEditedInSession = false,
+    this.raqimMetadata,
+    this.mp3Inspection,
+    this.audioSha256,
   });
 
   bool get isDone => status == BatchItemStatus.completed || status == BatchItemStatus.skipped;

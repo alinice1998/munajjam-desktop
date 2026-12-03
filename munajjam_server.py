@@ -33,7 +33,7 @@ import numpy as np
 
 # Import our neural aligner
 from neural_aligner import ZipformerNeuralAligner
-from quran_metadata import legacy_riwaya, describe_riwayah
+from quran_metadata import legacy_riwaya, describe_riwayah, compute_file_sha256
 
 # Base Paths
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -352,12 +352,15 @@ async def create_align_job(
     with open(input_path, "wb") as buffer:
         shutil.copyfileobj(upload_file.file, buffer)
 
+    audio_sha256 = compute_file_sha256(input_path)
+
     # 3. التحويل إلى WAV 16kHz
     if not convert_audio_to_wav(input_path, wav_path):
         shutil.rmtree(temp_dir)
         raise HTTPException(status_code=400, detail="فشل تحويل الملف الصوتي إلى صيغة WAV.")
 
     # 4. تسجيل المهمة
+    quran_meta = {**describe_riwayah(riwaya, audio_sha256=audio_sha256), "surah_number": surah_id}
     JOBS[job_id] = {
         "status": "processing",
         "progress": 5.0,
@@ -367,7 +370,7 @@ async def create_align_job(
         "total_seconds": 0.0,
         "result": None,
         "error": None,
-        "quran_metadata": {**describe_riwayah(riwaya), "surah_number": surah_id},
+        "quran_metadata": quran_meta,
         "start_time": time.time()
     }
 
@@ -389,8 +392,7 @@ async def create_align_job(
     )
 
     return {
-        **describe_riwayah(riwaya),
-        "surah_number": surah_id,
+        **quran_meta,
         "status": "success",
         "job_id": job_id,
         "message": "تم استلام الملف الصوتي وبدء التزمين في الخلفية بنجاح"
@@ -495,6 +497,8 @@ async def align_audio_endpoint(
         with open(input_path, "wb") as buffer:
             shutil.copyfileobj(audio.file, buffer)
 
+        audio_sha256 = compute_file_sha256(input_path)
+
         if not convert_audio_to_wav(input_path, wav_path):
             raise HTTPException(status_code=400, detail="فشل تحويل الملف الصوتي إلى صيغة WAV.")
 
@@ -522,7 +526,7 @@ async def align_audio_endpoint(
                     method=method
                 )
 
-        return {**res, **describe_riwayah(riwaya), "surah_number": surah_id}
+        return {**res, **describe_riwayah(riwaya, audio_sha256=audio_sha256), "surah_number": surah_id}
 
     except Exception as e:
         import traceback

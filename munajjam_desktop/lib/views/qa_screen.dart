@@ -6,6 +6,7 @@ import '../core/theme/app_theme.dart';
 import '../providers/alignment_provider.dart';
 import '../services/audio_service.dart';
 import 'widgets/ayah_list_view.dart';
+import 'widgets/batch_alignment_modal.dart';
 import 'widgets/config_modal.dart';
 import 'widgets/custom_title_bar.dart';
 import 'widgets/header_bar.dart';
@@ -29,6 +30,14 @@ class QAScreen extends StatefulWidget {
 }
 
 class _QAScreenState extends State<QAScreen> {
+  final FocusNode _jumpAyahFocusNode = FocusNode();
+
+  @override
+  void dispose() {
+    _jumpAyahFocusNode.dispose();
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
     final alignProvider = context.watch<AlignmentProvider>();
@@ -41,6 +50,24 @@ class _QAScreenState extends State<QAScreen> {
         autofocus: true,
         onKeyEvent: (node, event) {
           if (event is! KeyDownEvent) return KeyEventResult.ignored;
+
+          final isCtrl = HardwareKeyboard.instance.isControlPressed;
+
+          // Ctrl+S: Direct Save In-Place (works even when focus is inside a text field!)
+          if (isCtrl && event.logicalKey == LogicalKeyboardKey.keyS) {
+            if (alignProvider.segments.isNotEmpty) {
+              HeaderBar.handleQuickSave(context, alignProvider);
+            }
+            return KeyEventResult.handled;
+          }
+
+          // Ctrl+G: Focus Jump-to-Ayah box immediately
+          if (isCtrl && event.logicalKey == LogicalKeyboardKey.keyG) {
+            if (alignProvider.segments.isNotEmpty) {
+              _jumpAyahFocusNode.requestFocus();
+            }
+            return KeyEventResult.handled;
+          }
 
           final primaryFocus = FocusManager.instance.primaryFocus;
           if (primaryFocus?.context?.widget is EditableText) {
@@ -70,87 +97,93 @@ class _QAScreenState extends State<QAScreen> {
           textDirection: isRTL ? TextDirection.rtl : TextDirection.ltr,
           child: Column(
             children: [
-            // 0. Window Custom Title Bar
-            CustomTitleBar(localeCode: widget.currentLocale),
+              // 0. Window Custom Title Bar
+              CustomTitleBar(localeCode: widget.currentLocale),
 
-            // 1. Top Header Bar
-            HeaderBar(
-              onLanguageToggle: widget.onLanguageToggle,
-              currentLocale: widget.currentLocale,
-            ),
+              // 1. Top Header Bar
+              HeaderBar(
+                onLanguageToggle: widget.onLanguageToggle,
+                currentLocale: widget.currentLocale,
+              ),
 
-            // 2. Main Content
-            Expanded(
-              child: SingleChildScrollView(
-                padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 20),
-                child: Center(
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 1400),
-                    child: !hasSegments
-                        ? _buildWelcomeState(context)
-                        : Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              // Surah Info Header Card
-                              SurahInfoCard(localeCode: widget.currentLocale),
-                              const SizedBox(height: 16),
+              // 2. Main Content
+              Expanded(
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
+                  child: Center(
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 1440),
+                      child: !hasSegments
+                          ? _buildWelcomeState(context)
+                          : Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                // Surah Info Header Card + Quick Khatma Surah Switcher
+                                SurahInfoCard(localeCode: widget.currentLocale),
+                                const SizedBox(height: 14),
 
-                              // Interactive Multi-Level Waveform Editor
-                              WaveformEditor(localeCode: widget.currentLocale),
-                              const SizedBox(height: 20),
+                                // Interactive Multi-Level Waveform Editor
+                                WaveformEditor(localeCode: widget.currentLocale),
+                                const SizedBox(height: 16),
 
-                              // 2-Column Section: Karaoke Quran Player & Ayah List
-                              LayoutBuilder(
-                                builder: (context, constraints) {
-                                  if (constraints.maxWidth > 900) {
-                                    return Row(
-                                      crossAxisAlignment: CrossAxisAlignment.start,
-                                      children: [
-                                        Expanded(
-                                          child: KaraokePlayer(localeCode: widget.currentLocale),
-                                        ),
-                                        const SizedBox(width: 20),
-                                        Expanded(
-                                          child: AyahListView(localeCode: widget.currentLocale),
-                                        ),
-                                      ],
-                                    );
-                                  } else {
-                                    return Column(
-                                      children: [
-                                        KaraokePlayer(localeCode: widget.currentLocale),
-                                        const SizedBox(height: 16),
-                                        AyahListView(localeCode: widget.currentLocale),
-                                      ],
-                                    );
-                                  }
-                                },
-                              ),
-                            ],
-                          ),
+                                // 2-Column Section: Karaoke Quran Player & Ayah List
+                                LayoutBuilder(
+                                  builder: (context, constraints) {
+                                    if (constraints.maxWidth > 900) {
+                                      return Row(
+                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        children: [
+                                          Expanded(
+                                            child: KaraokePlayer(localeCode: widget.currentLocale),
+                                          ),
+                                          const SizedBox(width: 18),
+                                          Expanded(
+                                            child: AyahListView(
+                                              localeCode: widget.currentLocale,
+                                              jumpFocusNode: _jumpAyahFocusNode,
+                                            ),
+                                          ),
+                                        ],
+                                      );
+                                    } else {
+                                      return Column(
+                                        children: [
+                                          KaraokePlayer(localeCode: widget.currentLocale),
+                                          const SizedBox(height: 16),
+                                          AyahListView(
+                                            localeCode: widget.currentLocale,
+                                            jumpFocusNode: _jumpAyahFocusNode,
+                                          ),
+                                        ],
+                                      );
+                                    }
+                                  },
+                                ),
+                              ],
+                            ),
+                    ),
                   ),
                 ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
-      ),
       ),
     );
   }
 
   Widget _buildWelcomeState(BuildContext context) {
     return Container(
-      margin: const EdgeInsets.only(top: 60),
-      padding: const EdgeInsets.all(40),
-      constraints: const BoxConstraints(maxWidth: 600),
+      margin: const EdgeInsets.only(top: 50),
+      padding: const EdgeInsets.all(36),
+      constraints: const BoxConstraints(maxWidth: 640),
       decoration: BoxDecoration(
         color: AppColors.glassCard,
         borderRadius: BorderRadius.circular(24),
         border: Border.all(color: AppColors.glassBorder),
         boxShadow: [
           BoxShadow(
-            color: Colors.black.withOpacity(0.5),
+            color: Colors.black.withValues(alpha: 0.5),
             blurRadius: 30,
             offset: const Offset(0, 10),
           ),
@@ -165,12 +198,12 @@ class _QAScreenState extends State<QAScreen> {
             decoration: BoxDecoration(
               gradient: LinearGradient(
                 colors: [
-                  AppColors.primaryEmerald.withOpacity(0.2),
-                  AppColors.primaryTeal.withOpacity(0.1),
+                  AppColors.primaryEmerald.withValues(alpha: 0.2),
+                  AppColors.primaryTeal.withValues(alpha: 0.1),
                 ],
               ),
               borderRadius: BorderRadius.circular(20),
-              border: Border.all(color: AppColors.primaryEmerald.withOpacity(0.3)),
+              border: Border.all(color: AppColors.primaryEmerald.withValues(alpha: 0.3)),
             ),
             child: const Icon(Icons.auto_awesome, color: AppColors.primaryEmerald, size: 36),
           ),
@@ -194,17 +227,14 @@ class _QAScreenState extends State<QAScreen> {
               height: 1.6,
             ),
           ),
-          const SizedBox(height: 28),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.center,
+          const SizedBox(height: 26),
+          Wrap(
+            alignment: WrapAlignment.center,
+            spacing: 10,
+            runSpacing: 10,
             children: [
               ElevatedButton.icon(
-                onPressed: () {
-                  showDialog(
-                    context: context,
-                    builder: (ctx) => HybridAlignmentModal(localeCode: widget.currentLocale),
-                  );
-                },
+                onPressed: () => HybridAlignmentModal.show(context, localeCode: widget.currentLocale),
                 icon: const Icon(Icons.cloud_upload_outlined, color: Colors.white, size: 18),
                 label: Text(
                   AppLocale.get(context, 'uploadAndAlign', localeCode: widget.currentLocale),
@@ -212,11 +242,23 @@ class _QAScreenState extends State<QAScreen> {
                 ),
                 style: ElevatedButton.styleFrom(
                   backgroundColor: AppColors.primaryEmerald,
-                  padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
+                  padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 15),
                   shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
                 ),
               ),
-              const SizedBox(width: 12),
+              ElevatedButton.icon(
+                onPressed: () => BatchAlignmentModal.show(context, localeCode: widget.currentLocale),
+                icon: const Icon(Icons.playlist_play_rounded, color: Colors.white, size: 19),
+                label: Text(
+                  AppLocale.get(context, 'batchAlignment', localeCode: widget.currentLocale),
+                  style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13),
+                ),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF0284C7),
+                  padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 15),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                ),
+              ),
               OutlinedButton.icon(
                 onPressed: () {
                   showDialog(
@@ -231,7 +273,7 @@ class _QAScreenState extends State<QAScreen> {
                 ),
                 style: OutlinedButton.styleFrom(
                   side: const BorderSide(color: AppColors.glassBorder),
-                  padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
+                  padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 15),
                   shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
                 ),
               ),

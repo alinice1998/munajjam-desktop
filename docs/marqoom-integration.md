@@ -1,10 +1,10 @@
 # Marqoom integration
 
-Munajjam adopts the Marqoom terminology v0.1 registry codes at its public data boundaries. This is not certification of the Quran text or of acoustic alignment accuracy, and it does not claim to implement a finalized Marqoom timing file format (that format is still being developed).
+Munajjam adopts both the **Marqoom Terminology v0.1** registry codes and the **Marqoom Quranic Audio Data v0.1** content model at its public data boundaries. This is not certification of the Quran text or of acoustic alignment accuracy.
 
-## Export format 2
+## Export format 2 (Marqoom Terminology v0.1 + Audio Data v0.1)
 
-Individual exports and batch exports share `QuranMetadata.exportAlignment`. The batch manifest uses the same metadata definitions.
+Individual exports and batch exports share `QuranMetadata.exportAlignment`. The batch manifest (`khatmah_manifest.json`) uses the same metadata definitions.
 
 | Field | Meaning |
 | --- | --- |
@@ -12,9 +12,19 @@ Individual exports and batch exports share `QuranMetadata.exportAlignment`. The 
 | `surah_number` | Quran reference number, replacing the old `surah_id` export key |
 | `riwayah` | `hafs_an_asim` or `warsh_an_nafi` |
 | `ayah_numbering_system` | `kufi` for the bundled Hafs data, `madani_last` for the bundled Warsh data |
+| `audio_sha256` | Lowercase SHA-256 fingerprint of the aligned audio file (binds timings to the exact file, per Marqoom Audio v0.1) |
+| `audio_file` | Audio filename associated with the export (informational; `audio_sha256` is the authoritative file identity) |
+| `reciter_code` | Canonical Marqoom reciter code when parsed from a Raqim filename or explicitly supplied |
+| `made_by` | Timing producer (`munajjam` by default) |
+| `method` | Timing method (`tool` for automatic alignment, upgraded to `tool+manual` after editor adjustments) |
 | `time_unit` | `second` |
 | `time_origin` | `start_of_audio_file` |
 | `word_segmentation` | Explicitly describes chronological spoken segments, including possible repetitions and multiword segments; array offsets are not Quran word positions |
+
+### Raqim v2 & MP3 header inspection
+
+- **Raqim v2 filename parsing**: `AudioFileInspector.parseRaqimFileName` automatically extracts `surah_number`, `reciter_code`, `riwayah` (all 20 Marqoom short/full codes), `wajh`, bitrate, and `FX` flags from Raqim-named files (e.g. `QR_SC1447_ibrahim-dosari_As-Hf_mdd_128kbps_FX_001.mp3`) without silently defaulting unsupported riwayahs to Hafs.
+- **MP3 length header check (`Xing` / `Info` / `VBRI` + CBR padding)**: Munajjam decodes local audio to WAV via FFmpeg for exact alignment and review, so defective MP3s without a length header play accurately inside Munajjam but drift in browsers/web platforms. `AudioFileInspector.inspectMp3Header` inspects MP3 headers in milliseconds and warns the user in single-surah, batch, and editor views, recommending WAV alignment + Raqim 2 conversion or lossless header repair.
 
 `time_unit`, `time_origin`, `format_version`, and the container layout are Munajjam's documented interchange contract, not a claim that Marqoom has finalized those fields. Existing `ayahs`, `words`, and `breath_groups` arrays retain their structure. Consumers of old exports should accept `surah_number ?? surah_id` and `riwayah ?? riwaya` and normalize legacy codes. New exports do not contain the old `surah_id` or `riwaya` keys.
 

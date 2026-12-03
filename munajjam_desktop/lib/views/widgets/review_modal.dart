@@ -9,11 +9,13 @@ import '../../services/audio_service.dart';
 class ReviewModal extends StatefulWidget {
   final String localeCode;
   final Function(double timestamp)? onNavigate;
+  final bool initialShowBoundaryTab;
 
   const ReviewModal({
     super.key,
     this.localeCode = 'ar',
     this.onNavigate,
+    this.initialShowBoundaryTab = false,
   });
 
   @override
@@ -24,6 +26,13 @@ class _ReviewModalState extends State<ReviewModal> {
   String _searchQuery = '';
   final TextEditingController _searchController = TextEditingController();
   AlignmentGranularity? _selectedGranularity;
+  bool _showBoundaryTab = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _showBoundaryTab = widget.initialShowBoundaryTab;
+  }
 
   @override
   void dispose() {
@@ -42,6 +51,7 @@ class _ReviewModalState extends State<ReviewModal> {
     final ayahItems = alignProvider.ayahReviewItems;
     final breathItems = alignProvider.breathReviewItems;
     final wordItems = alignProvider.wordReviewItems;
+    final boundaryIssues = alignProvider.boundaryIssues;
 
     final currentItems = switch (_selectedGranularity!) {
       AlignmentGranularity.ayah => ayahItems,
@@ -166,7 +176,7 @@ class _ReviewModalState extends State<ReviewModal> {
                 ),
               ),
 
-              // 2. Granularity Level Tabs (Ayah, Breath, Word)
+              // 2. Granularity Level Tabs (Ayah, Breath, Word) + Structural Boundary QA Tab
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
                 decoration: BoxDecoration(
@@ -180,28 +190,194 @@ class _ReviewModalState extends State<ReviewModal> {
                       label: '📜 الآيات',
                       count: ayahItems.length,
                       color: AppColors.primaryEmerald,
-                      isSelected: _selectedGranularity == AlignmentGranularity.ayah,
+                      isSelected: !_showBoundaryTab && _selectedGranularity == AlignmentGranularity.ayah,
                     ),
-                    const SizedBox(width: 8),
+                    const SizedBox(width: 6),
                     _buildGranularityTab(
                       granularity: AlignmentGranularity.breath,
-                      label: '🌬️ الأنفاس والسكتات',
+                      label: '🌬️ الأنفاس',
                       count: breathItems.length,
                       color: AppColors.primaryTeal,
-                      isSelected: _selectedGranularity == AlignmentGranularity.breath,
+                      isSelected: !_showBoundaryTab && _selectedGranularity == AlignmentGranularity.breath,
                     ),
-                    const SizedBox(width: 8),
+                    const SizedBox(width: 6),
                     _buildGranularityTab(
                       granularity: AlignmentGranularity.word,
                       label: '🔤 الكلمات',
                       count: wordItems.length,
                       color: const Color(0xFF6366F1),
-                      isSelected: _selectedGranularity == AlignmentGranularity.word,
+                      isSelected: !_showBoundaryTab && _selectedGranularity == AlignmentGranularity.word,
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: InkWell(
+                        onTap: () => setState(() => _showBoundaryTab = true),
+                        borderRadius: BorderRadius.circular(8),
+                        child: AnimatedContainer(
+                          duration: const Duration(milliseconds: 180),
+                          padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 8),
+                          decoration: BoxDecoration(
+                            color: _showBoundaryTab ? AppColors.warningAmber.withValues(alpha: 0.2) : Colors.transparent,
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(
+                              color: _showBoundaryTab ? AppColors.warningAmber.withValues(alpha: 0.65) : AppColors.glassBorder.withValues(alpha: 0.3),
+                              width: _showBoundaryTab ? 1.5 : 1,
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Text(
+                                '⚠️ الحدود',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: _showBoundaryTab ? FontWeight.bold : FontWeight.normal,
+                                  color: _showBoundaryTab ? Colors.white : AppColors.textSecondary,
+                                ),
+                              ),
+                              const SizedBox(width: 5),
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+                                decoration: BoxDecoration(
+                                  color: _showBoundaryTab ? AppColors.warningAmber : AppColors.surfaceDark,
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                                child: Text(
+                                  '${boundaryIssues.length}',
+                                  style: TextStyle(
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.bold,
+                                    color: _showBoundaryTab ? Colors.black : AppColors.textMuted,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
                     ),
                   ],
                 ),
               ),
 
+              if (_showBoundaryTab) ...[
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                  color: AppColors.surfaceDark.withValues(alpha: 0.25),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.fact_check_outlined, size: 16, color: AppColors.warningAmber),
+                      const SizedBox(width: 8),
+                      const Expanded(
+                        child: Text(
+                          'فحص تلقائي للبداية الصفرية، والفجوات الزمنية، والتداخلات، والمدد الشاذة بين الآيات',
+                          style: TextStyle(fontSize: 11.5, color: AppColors.textSecondary),
+                        ),
+                      ),
+                      if (boundaryIssues.isNotEmpty)
+                        ElevatedButton.icon(
+                          onPressed: () {
+                            final fixed = alignProvider.fixBoundaryOverlapsAndGaps();
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(
+                                content: Text(fixed > 0
+                                    ? 'تم إصلاح $fixed موضع (تداخل/فجوة) مع مزامنة الكلمات والسكتات — اضغط Ctrl+S للحفظ'
+                                    : 'لا توجد فجوات صغيرة أو تداخلات قابلة للإصلاح الآلي'),
+                                backgroundColor: AppColors.primaryEmerald,
+                              ),
+                            );
+                          },
+                          icon: const Icon(Icons.auto_fix_high_rounded, size: 14, color: Colors.white),
+                          label: const Text('إصلاح التداخلات والفجوات', style: TextStyle(fontSize: 11, color: Colors.white)),
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: AppColors.primaryEmerald,
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                            minimumSize: Size.zero,
+                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+                Expanded(
+                  child: boundaryIssues.isEmpty
+                      ? const Center(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(Icons.verified_rounded, size: 48, color: AppColors.scoreHigh),
+                              SizedBox(height: 10),
+                              Text('ممتاز! جميع حدود الآيات سليمة ومتصلة دون تداخلات أو فجوات شاذة', style: TextStyle(color: AppColors.textSecondary, fontSize: 13)),
+                            ],
+                          ),
+                        )
+                      : ListView.separated(
+                          padding: const EdgeInsets.all(16),
+                          itemCount: boundaryIssues.length,
+                          separatorBuilder: (_, __) => const SizedBox(height: 8),
+                          itemBuilder: (context, idx) {
+                            final issue = boundaryIssues[idx];
+                            final color = issue.isError ? AppColors.dangerRed : AppColors.warningAmber;
+                            return Container(
+                              padding: const EdgeInsets.all(12),
+                              decoration: BoxDecoration(
+                                color: AppColors.surfaceDark.withValues(alpha: 0.7),
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(color: color.withValues(alpha: 0.35)),
+                              ),
+                              child: Row(
+                                children: [
+                                  Icon(issue.isError ? Icons.error_outline_rounded : Icons.warning_amber_rounded, color: color, size: 20),
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      children: [
+                                        Row(
+                                          children: [
+                                            Text(issue.titleAr, style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.bold, color: color)),
+                                            const SizedBox(width: 8),
+                                            Text('آية #${issue.ayahNumber} • ${issue.timestamp.toStringAsFixed(2)}s', style: const TextStyle(fontSize: 11, fontFamily: 'monospace', color: AppColors.textMuted)),
+                                          ],
+                                        ),
+                                        const SizedBox(height: 4),
+                                        Text(issue.detailsAr, style: const TextStyle(fontSize: 11.5, color: AppColors.textSecondary)),
+                                      ],
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  OutlinedButton.icon(
+                                    onPressed: () => audioService.playBoundaryPreview(issue.timestamp),
+                                    icon: Icon(Icons.hearing_rounded, size: 14, color: color),
+                                    label: Text('معاينة', style: TextStyle(fontSize: 11, color: color)),
+                                    style: OutlinedButton.styleFrom(
+                                      side: BorderSide(color: color.withValues(alpha: 0.45)),
+                                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                                      minimumSize: Size.zero,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  ElevatedButton.icon(
+                                    onPressed: () {
+                                      alignProvider.setGranularity(AlignmentGranularity.ayah);
+                                      Navigator.pop(context);
+                                      widget.onNavigate?.call(issue.timestamp);
+                                    },
+                                    icon: const Icon(Icons.near_me_rounded, size: 14, color: Colors.white),
+                                    label: const Text('انتقال', style: TextStyle(fontSize: 11, color: Colors.white)),
+                                    style: ElevatedButton.styleFrom(
+                                      backgroundColor: AppColors.primaryEmerald,
+                                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                                      minimumSize: Size.zero,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            );
+                          },
+                        ),
+                ),
+              ] else ...[
               // 2.5 Dynamic Threshold Selector Bar
               _buildThresholdControlBar(alignProvider, activeColor, currentThreshold),
 
@@ -279,6 +455,8 @@ class _ReviewModalState extends State<ReviewModal> {
                       ),
               ),
 
+              ],
+
               // 5. Footer
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
@@ -323,6 +501,7 @@ class _ReviewModalState extends State<ReviewModal> {
       child: InkWell(
         onTap: () {
           setState(() {
+            _showBoundaryTab = false;
             _selectedGranularity = granularity;
             _searchQuery = '';
             _searchController.clear();

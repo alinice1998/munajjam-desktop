@@ -2,7 +2,7 @@ import ast
 from pathlib import Path
 import unittest
 
-from quran_metadata import legacy_riwaya, describe_riwayah
+from quran_metadata import legacy_riwaya, describe_riwayah, compute_file_sha256
 
 
 class QuranMetadataTest(unittest.TestCase):
@@ -19,7 +19,24 @@ class QuranMetadataTest(unittest.TestCase):
         response = scope['get_align_job_status']('job')
         self.assertEqual(response['riwayah'], 'warsh_an_nafi')
         self.assertEqual(response['ayah_numbering_system'], 'madani_last')
+        self.assertEqual(response['made_by'], 'munajjam')
+        self.assertEqual(response['method'], 'tool')
         self.assertEqual(response['data'][0]['ayah_number'], 1)
+
+    def test_audio_sha256_and_audio_v01_metadata(self):
+        import tempfile
+        with tempfile.NamedTemporaryFile(delete=False) as tmp:
+            tmp.write(b'munajjam-marqoom-audio-test')
+            tmp_path = tmp.name
+        try:
+            digest = compute_file_sha256(tmp_path)
+            self.assertEqual(len(digest), 64)
+            meta = describe_riwayah('hafs_an_asim', audio_sha256=digest)
+            self.assertEqual(meta['audio_sha256'], digest)
+            self.assertEqual(meta['made_by'], 'munajjam')
+            self.assertEqual(meta['method'], 'tool')
+        finally:
+            Path(tmp_path).unlink(missing_ok=True)
 
     def test_http_endpoints_accept_canonical_and_legacy_requests(self):
         from fastapi import FastAPI, File, Form, UploadFile, BackgroundTasks, HTTPException
